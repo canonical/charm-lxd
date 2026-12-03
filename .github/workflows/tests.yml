@@ -67,7 +67,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Setup LXD
-      uses: canonical/setup-lxd@25c036d6aa7fd68c4d980887ad2c0fb122234cd0 # main
+      uses: canonical/setup-lxd@3eac370ae0706c5cf49daef0f892c58a34c7da57 # main
       with:
         channel: latest/edge
         preseed: ${{ steps.read_preseed.outputs.preseed }}
@@ -127,7 +127,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Setup LXD
-      uses: canonical/setup-lxd@25c036d6aa7fd68c4d980887ad2c0fb122234cd0 # main
+      uses: canonical/setup-lxd@3eac370ae0706c5cf49daef0f892c58a34c7da57 # main
       with:
         channel: latest/edge
         preseed: ${{ steps.read_preseed.outputs.preseed }}
@@ -301,7 +301,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Setup LXD
-      uses: canonical/setup-lxd@25c036d6aa7fd68c4d980887ad2c0fb122234cd0 # main
+      uses: canonical/setup-lxd@3eac370ae0706c5cf49daef0f892c58a34c7da57 # main
       with:
         channel: latest/edge
         preseed: ${{ steps.read_preseed.outputs.preseed }}
