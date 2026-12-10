@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 import pylxd
+import yaml
 from charm import LxdCharm
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -316,6 +317,62 @@ def test_loki_departure_updates_remaining_endpoint(endpoints, current_url, expec
     assert config.get("loki.api.url") == expected_url
     assert config["other"] == "value"
     assert client.api.put.call_count == int(writes)
+
+
+@pytest.mark.parametrize(
+    ("preseed", "address", "port", "endpoint"),
+    [
+        ("", "192.0.2.20", 8443, "192.0.2.20:8443"),
+        ("", "2001:db8::20", 9443, "[2001:db8::20]:9443"),
+        ("config: {}", "192.0.2.20", 9443, "192.0.2.20:9443"),
+    ],
+)
+def test_cluster_init_address(preseed, address, port, endpoint):
+    """Both initialization paths configure the cluster binding and remember the port."""
+    space_address = mock.Mock(return_value=address)
+    apply_preseed = mock.Mock()
+    charm = _FakeCharm(
+        config={
+            "mode": "cluster",
+            "lxd-preseed": preseed,
+            "lxd-init-storage": False,
+            "lxd-init-network": False,
+            "lxd-cluster-port": port,
+        },
+        _stored=SimpleNamespace(config={}),
+        unit=mock.Mock(),
+        juju_space_get_address=space_address,
+        lxd_apply_preseed=apply_preseed,
+        juju_set_proxy=mock.Mock(),
+    )
+    with mock.patch("charm.pylxd.Client") as client:
+        client.return_value.api.get.return_value.json.return_value = {"metadata": {"config": {}}}
+        charm.lxd_init()
+
+    space_address.assert_called_once_with("cluster")
+    if preseed:
+        config = yaml.safe_load(apply_preseed.call_args.args[0])["config"]
+    else:
+        config = client.return_value.api.put.call_args.kwargs["json"]["config"]
+    assert config == {"cluster.https_address": endpoint}
+    assert charm._stored.config["lxd-cluster-port"] == port
+
+
+def test_cluster_join_uses_initialized_port():
+    """A joining unit advertises the port it initialized, even with a pending config change."""
+    apply_preseed = mock.Mock()
+    charm = _FakeCharm(
+        config={"lxd-cluster-port": 8443},
+        _stored=SimpleNamespace(config={"lxd-cluster-port": 9443}),
+        unit=mock.Mock(),
+        model=SimpleNamespace(storages={}),
+        juju_space_get_address=mock.Mock(return_value="2001:db8::21"),
+        lxd_apply_preseed=apply_preseed,
+    )
+    charm.lxd_cluster_join("token", [])
+
+    preseed = yaml.safe_load(apply_preseed.call_args.args[0])
+    assert preseed["cluster"]["server_address"] == "[2001:db8::21]:9443"
 
 
 @pytest.mark.parametrize("outcome", ["deleted", "missing", "disabled", "api-error"])
