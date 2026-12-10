@@ -582,6 +582,7 @@ class LxdCharm(CharmBase):
         logger.info("Installing the LXD charm")
         # Confirm that the config is valid
         if not self.config_is_valid():
+            event.defer()
             return
 
         # Install LXD itself

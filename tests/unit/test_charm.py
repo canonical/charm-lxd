@@ -375,6 +375,22 @@ def test_cluster_join_uses_initialized_port():
     assert preseed["cluster"]["server_address"] == "[2001:db8::21]:9443"
 
 
+@pytest.mark.parametrize("port", [0, 65536])
+def test_invalid_cluster_port_defers_install(port):
+    """Installation can retry after the operator corrects an out-of-range port."""
+    charm = _FakeCharm(
+        config={"lxd-cluster-port": port},
+        _stored=SimpleNamespace(config={}, lxd_initialized=False),
+        model=SimpleNamespace(storages={}),
+        unit=mock.Mock(),
+    )
+    event = mock.Mock()
+    charm._on_charm_install(event)
+
+    assert charm.unit.status == BlockedStatus("lxd-cluster-port must be between 1 and 65535")
+    event.defer.assert_called_once_with()
+
+
 @pytest.mark.parametrize("outcome", ["deleted", "missing", "disabled", "api-error"])
 def test_cluster_departure_preserves_members_until_removed(outcome):
     """Keep peer data and defer on failure; clear it when deletion is complete."""
