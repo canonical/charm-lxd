@@ -1521,6 +1521,10 @@ class LxdCharm(CharmBase):
                 self.unit_blocked(f"Can't modify lxd- keys after initialization: {k}")
                 return False
 
+        if not 1 <= int(self.config["lxd-cluster-port"]) <= 65535:
+            self.unit_blocked("lxd-cluster-port must be between 1 and 65535")
+            return False
+
         # If lxd-preseed is set, ensure it's valid YAML. Allowed in any mode.
         preseed: str = self.config.get("lxd-preseed", "")
         if preseed:
@@ -1729,6 +1733,16 @@ class LxdCharm(CharmBase):
 
         logger.debug("LXD preseed applied successfully")
 
+    def _cluster_address(self, port: int) -> str:
+        """Return the cluster binding address and port in LXD endpoint format."""
+        addr = self.juju_space_get_address("cluster")
+        if not addr:
+            self.unit_blocked("Unable to get the cluster space address")
+            raise RuntimeError
+        if ":" in addr:
+            addr = f"[{addr}]"
+        return f"{addr}:{port}"
+
     def lxd_cluster_join(self, token: str, member_config: List[Dict]) -> None:
         """Join an existing cluster."""
         logger.debug("Joining cluster")
@@ -1739,11 +1753,6 @@ class LxdCharm(CharmBase):
                 if m.get("entity") == "storage-pool" and m.get("key") == "source":
                     dev = str(self.model.storages["local"][0].location)
                     m["value"] = dev
-
-        cluster_address = self.juju_space_get_address("cluster")
-        if not cluster_address:
-            self.unit_blocked("Unable to get the cluster space address")
-            raise RuntimeError
 
         self.unit_maintenance("Joining cluster")
 
@@ -1756,7 +1765,7 @@ class LxdCharm(CharmBase):
             "cluster": {
                 "enabled": True,
                 "member_config": member_config,
-                "server_address": cluster_address,
+                "server_address": self._cluster_address(self._stored.config["lxd-cluster-port"]),
                 "cluster_token": token,
             },
         }
@@ -2068,6 +2077,8 @@ class LxdCharm(CharmBase):
 
         preseed: str = self.config.get("lxd-preseed", "")
 
+        cluster_port = int(self.config["lxd-cluster-port"])
+
         # network and storage pool creation can be disabled by the config
         init_storage: bool = self.config["lxd-init-storage"]
         init_network: bool = self.config["lxd-init-network"]
@@ -2080,10 +2091,7 @@ class LxdCharm(CharmBase):
             # Leader applies the custom preseed, injecting cluster bits
             self.unit_maintenance("Applying LXD cluster init preseed (leader)")
 
-            cluster_address = self.juju_space_get_address("cluster")
-            if not cluster_address:
-                self.unit_blocked("Unable to get the cluster space address")
-                raise RuntimeError
+            cluster_address = self._cluster_address(cluster_port)
 
             server_name: str = os.uname().nodename
 
@@ -2216,10 +2224,7 @@ class LxdCharm(CharmBase):
                         }
 
                 if mode == "cluster":
-                    cluster_address = self.juju_space_get_address("cluster")
-                    if not cluster_address:
-                        self.unit_blocked("Unable to get the cluster space address")
-                        raise RuntimeError
+                    cluster_address = self._cluster_address(cluster_port)
 
                     self.unit_maintenance(f"Configuring cluster.https_address ({cluster_address})")
                     conf = client.api.get().json()["metadata"]["config"]
@@ -2251,6 +2256,7 @@ class LxdCharm(CharmBase):
         self.juju_set_proxy()
 
         # Done with the initialization
+        self._stored.config["lxd-cluster-port"] = cluster_port
         self._stored.config["mode"] = mode
         self._stored.config["lxd-preseed"] = preseed
         self._stored.config["lxd-init-storage"] = init_storage
