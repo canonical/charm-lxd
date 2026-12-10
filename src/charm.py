@@ -664,7 +664,7 @@ class LxdCharm(CharmBase):
             if k.startswith("lxd-listen-"):
                 continue
 
-            if k.startswith("lxd-"):
+            if k.startswith("lxd-") and k not in self._stored.config:
                 logger.warning(
                     f"The new {k!r} key won't be applied to existing units "
                     "as their LXD is already initialized"

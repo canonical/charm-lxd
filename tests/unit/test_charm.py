@@ -391,6 +391,24 @@ def test_invalid_cluster_port_defers_install(port):
     event.defer.assert_called_once_with()
 
 
+def test_cluster_port_upgrade():
+    """Older units adopt the default, and later upgrades preserve the initialized port."""
+    charm = _FakeCharm(
+        config={"lxd-cluster-port": 8443},
+        _stored=SimpleNamespace(config={}, lxd_initialized=True),
+        model=SimpleNamespace(storages={}),
+        unit=mock.Mock(),
+        resource_sideload=mock.Mock(),
+    )
+    charm._on_charm_upgrade(mock.Mock())
+    assert charm.config_is_valid()
+
+    charm.config["lxd-cluster-port"] = 9443
+    charm._on_charm_upgrade(mock.Mock())
+    assert charm._stored.config["lxd-cluster-port"] == 8443
+    assert not charm.config_is_valid()
+
+
 @pytest.mark.parametrize("outcome", ["deleted", "missing", "disabled", "api-error"])
 def test_cluster_departure_preserves_members_until_removed(outcome):
     """Keep peer data and defer on failure; clear it when deletion is complete."""
