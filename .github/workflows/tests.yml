@@ -350,7 +350,7 @@ jobs:
 
           echo "==> Test 24.04 charm in cluster mode with preseed"
           NODE_CREATED="2"
-          juju deploy ./lxd_ubuntu@24.04-amd64.charm --num-units "${NODE_CREATED}" --config mode=cluster --config snap-channel="latest/candidate" --config lxd-listen-https=true --config lxd-preseed="$(cat examples/cluster-preseed.yaml)"
+          juju deploy ./lxd_ubuntu@24.04-amd64.charm --num-units "${NODE_CREATED}" --config mode=cluster --config snap-channel="latest/candidate" --config lxd-listen-https=true --config lxd-cluster-port=9443 --config lxd-preseed="$(cat examples/cluster-preseed.yaml)"
           waitForApps lxd
 
           echo "==> Check that all members are online and fully operational"
@@ -373,6 +373,10 @@ jobs:
 
           echo "==> Check that all members are online and fully operational"
           checkOnlineMembers "${NODE_CREATED}"
+
+          echo "==> Check that every member advertises the configured cluster port"
+          MEMBERS_ON_PORT="$(juju exec --unit lxd/leader -- lxc cluster list --format csv | grep -cE ',https://[^,]+:9443,')"
+          [ "${MEMBERS_ON_PORT}" -eq "${NODE_CREATED}" ]
 
     - name: Test get-client-token action
       run: |
