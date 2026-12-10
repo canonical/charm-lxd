@@ -161,6 +161,11 @@ config:
       default: true
       description: Restrict access to sensitive files/dirs (/proc/sched_debug, /sys/kernel/slab)
 
+    lxd-cluster-port:
+      type: int
+      default: 8443
+      description: TCP port for cluster member communication, set at deployment (1-65535)
+
     lxd-init-network:
       type: boolean
       default: true
