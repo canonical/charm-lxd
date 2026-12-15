@@ -52,6 +52,13 @@ logger = logging.getLogger(__name__)
 logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 
+def _format_endpoint(address: str, port: int) -> str:
+    """Format an IPv4 or IPv6 address and TCP port for LXD."""
+    if ":" in address:
+        address = f"[{address}]"
+    return f"{address}:{port}"
+
+
 def _normalize_pem(pem_data: str) -> str:
     """Normalize PEM whitespace and wrap the encoded body for all PEM blocks."""
     pattern = re.compile(
@@ -200,12 +207,16 @@ class LxdCharm(CharmBase):
         )
 
     @property
+    def https_port(self) -> int:
+        """Return the client API port selected during initialization."""
+        return int(self._stored.config.get("lxd-https-port", self.ports["https"]))
+
+    @property
     def metrics_port(self) -> int:
         """Return the port to use for metrics collection."""
-        port: int = self.ports["https"]
         if self.config["lxd-listen-metrics"]:
-            port = self.ports["metrics"]
-        return port
+            return self.ports["metrics"]
+        return self.https_port
 
     @property
     def metrics_address(self) -> str:
@@ -214,7 +225,8 @@ class LxdCharm(CharmBase):
         First check if there is a dedicated metrics endpoint and fallback to the generic https
         listener where metrics are also available.
         """
-        addr: str = self.juju_space_get_address("metrics") or self.juju_space_get_address("https")
+        space = "metrics" if self.config["lxd-listen-metrics"] else "https"
+        addr = self.juju_space_get_address(space)
         if not addr:
             return ""
 
@@ -511,6 +523,9 @@ class LxdCharm(CharmBase):
             toggle_key: str = f"lxd-listen-{listener}"
             toggle_value: str = self.config.get(toggle_key, "")
             if toggle_value:
+                # Installation may have been deferred before the HTTPS port was validated.
+                if listener == "https" and not self._stored.lxd_initialized:
+                    continue
                 space_addr: str = self.juju_space_get_address(listener)
 
                 # Configure a listener or update it if needed
@@ -653,6 +668,9 @@ class LxdCharm(CharmBase):
         if not self._stored.lxd_initialized:
             logger.info("Nothing to upgrade as LXD is not initialized yet")
             return
+
+        # Earlier charm revisions always used the default client API port.
+        self._stored.config.setdefault("lxd-https-port", self.ports["https"])
 
         # If LXD was initialized and new `lxd-*` keys are introduced on
         # upgrades, those will need to be taken as-is (with a warning) because
@@ -1528,9 +1546,10 @@ class LxdCharm(CharmBase):
                 self.unit_blocked(f"Can't modify lxd- keys after initialization: {k}")
                 return False
 
-        if not 1 <= int(self.config["lxd-cluster-port"]) <= 65535:
-            self.unit_blocked("lxd-cluster-port must be between 1 and 65535")
-            return False
+        for key in ("lxd-cluster-port", "lxd-https-port"):
+            if not 1 <= int(self.config[key]) <= 65535:
+                self.unit_blocked(f"{key} must be between 1 and 65535")
+                return False
 
         # If lxd-preseed is set, ensure it's valid YAML. Allowed in any mode.
         preseed: str = self.config.get("lxd-preseed", "")
@@ -1746,9 +1765,7 @@ class LxdCharm(CharmBase):
         if not addr:
             self.unit_blocked("Unable to get the cluster space address")
             raise RuntimeError
-        if ":" in addr:
-            addr = f"[{addr}]"
-        return f"{addr}:{port}"
+        return _format_endpoint(addr, port)
 
     def lxd_cluster_join(self, token: str, member_config: List[Dict]) -> None:
         """Join an existing cluster."""
@@ -2264,6 +2281,7 @@ class LxdCharm(CharmBase):
 
         # Done with the initialization
         self._stored.config["lxd-cluster-port"] = cluster_port
+        self._stored.config["lxd-https-port"] = self.config["lxd-https-port"]
         self._stored.config["mode"] = mode
         self._stored.config["lxd-preseed"] = preseed
         self._stored.config["lxd-init-storage"] = init_storage
@@ -2350,14 +2368,16 @@ class LxdCharm(CharmBase):
             logger.error(msg)
             return False
 
+        port = self.https_port if listener == "https" else self.ports[listener]
+        endpoint = _format_endpoint(addr, port) if listener == "https" and addr else addr
         if addr:
-            msg = f"Configuring core.{listener}_address ({addr})"
+            msg = f"Configuring core.{listener}_address ({endpoint})"
         else:
             msg = f"Disabling core.{listener}_address"
         logger.debug(msg)
 
         try:
-            client.api.patch(json={"config": {f"core.{listener}_address": addr}})
+            client.api.patch(json={"config": {f"core.{listener}_address": endpoint}})
         except Exception as e:
             logger.error(f"Failed to set listener: {e}")
             return False
@@ -2366,7 +2386,7 @@ class LxdCharm(CharmBase):
         cmd: List[str] = ["close-port"]
         if addr:
             cmd = ["open-port"]
-        cmd += [str(self.ports[listener]), "--endpoints", listener]
+        cmd += [str(port), "--endpoints", listener]
         logger.debug(f"Calling {cmd}")
 
         try:

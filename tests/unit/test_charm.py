@@ -76,10 +76,11 @@ def _self_signed_pem(dns_names: Optional[List[str]] = None) -> str:
     return cert.public_bytes(serialization.Encoding.PEM).decode()
 
 
-def _charm_with_spaces(spaces, *, listen_metrics=False):
+def _charm_with_spaces(spaces, *, listen_metrics=False, https_port=8443):
     """Return a charm whose network spaces map to the given addresses."""
     return _FakeCharm(
         config={"lxd-listen-metrics": listen_metrics},
+        _stored=SimpleNamespace(config={"lxd-https-port": https_port}),
         juju_space_get_address=lambda name, require_ipv4=False: spaces.get(name, ""),
     )
 
@@ -376,6 +377,7 @@ def test_cluster_init_address(preseed, address, port, endpoint):
             "lxd-init-storage": False,
             "lxd-init-network": False,
             "lxd-cluster-port": port,
+            "lxd-https-port": 9444,
         },
         _stored=SimpleNamespace(config={}),
         unit=mock.Mock(),
@@ -394,6 +396,7 @@ def test_cluster_init_address(preseed, address, port, endpoint):
         config = client.return_value.api.put.call_args.kwargs["json"]["config"]
     assert config == {"cluster.https_address": endpoint}
     assert charm._stored.config["lxd-cluster-port"] == port
+    assert charm._stored.config["lxd-https-port"] == 9444
 
 
 def test_cluster_join_uses_initialized_port():
@@ -413,11 +416,12 @@ def test_cluster_join_uses_initialized_port():
     assert preseed["cluster"]["server_address"] == "[2001:db8::21]:9443"
 
 
+@pytest.mark.parametrize("key", ["lxd-cluster-port", "lxd-https-port"])
 @pytest.mark.parametrize("port", [0, 65536])
-def test_invalid_cluster_port_defers_install(port):
+def test_invalid_port_defers_install(key, port):
     """Installation can retry after the operator corrects an out-of-range port."""
     charm = _FakeCharm(
-        config={"lxd-cluster-port": port},
+        config={"lxd-cluster-port": 8443, "lxd-https-port": 8443, key: port},
         _stored=SimpleNamespace(config={}, lxd_initialized=False),
         model=SimpleNamespace(storages={}),
         unit=mock.Mock(),
@@ -425,14 +429,15 @@ def test_invalid_cluster_port_defers_install(port):
     event = mock.Mock()
     charm._on_charm_install(event)
 
-    assert charm.unit.status == BlockedStatus("lxd-cluster-port must be between 1 and 65535")
+    assert charm.unit.status == BlockedStatus(f"{key} must be between 1 and 65535")
     event.defer.assert_called_once_with()
 
 
-def test_cluster_port_upgrade():
+@pytest.mark.parametrize("key", ["lxd-cluster-port", "lxd-https-port"])
+def test_port_upgrade(key):
     """Older units adopt the default, and later upgrades preserve the initialized port."""
     charm = _FakeCharm(
-        config={"lxd-cluster-port": 8443},
+        config={"lxd-cluster-port": 8443, "lxd-https-port": 8443},
         _stored=SimpleNamespace(config={}, lxd_initialized=True),
         model=SimpleNamespace(storages={}),
         unit=mock.Mock(),
@@ -441,9 +446,9 @@ def test_cluster_port_upgrade():
     charm._on_charm_upgrade(mock.Mock())
     assert charm.config_is_valid()
 
-    charm.config["lxd-cluster-port"] = 9443
+    charm.config[key] = 9443
     charm._on_charm_upgrade(mock.Mock())
-    assert charm._stored.config["lxd-cluster-port"] == 8443
+    assert charm._stored.config[key] == 8443
     assert not charm.config_is_valid()
 
 
@@ -580,6 +585,30 @@ def test_sideload_tarball_without_arch_clears_previous_path(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["matching.tar", "missing.tar"]
 
 
+@pytest.mark.parametrize(
+    ("addr", "endpoint", "command"),
+    [
+        ("192.0.2.10", "192.0.2.10:9444", "open-port"),
+        ("2001:db8::10", "[2001:db8::10]:9444", "open-port"),
+        ("", "", "close-port"),
+    ],
+)
+def test_https_listener_uses_initialized_port(addr, endpoint, command):
+    """The LXD endpoint and Juju firewall use the same port despite a pending change."""
+    charm = _FakeCharm(
+        config={"lxd-https-port": 8443},
+        _stored=SimpleNamespace(config={"lxd-https-port": 9444}, addresses={}),
+    )
+    with mock.patch("charm.pylxd.Client") as client, mock.patch("charm.subprocess.run") as run:
+        assert charm.lxd_set_address("https", addr)
+
+    client.return_value.api.patch.assert_called_once_with(
+        json={"config": {"core.https_address": endpoint}}
+    )
+    assert run.call_args.args[0] == [command, "9444", "--endpoints", "https"]
+    assert charm._stored.addresses["https"] == addr
+
+
 def test_metrics_port_is_https_unless_metrics_listener_enabled():
     """The metrics port is the HTTPS port unless the dedicated metrics listener is on."""
     assert _charm_with_spaces({}).metrics_port == 8443
@@ -588,16 +617,16 @@ def test_metrics_port_is_https_unless_metrics_listener_enabled():
 
 def test_metrics_address_prefers_metrics_space():
     """The metrics space is used when it has an address."""
-    charm = _charm_with_spaces({"metrics": "10.0.0.1", "https": "10.0.0.2"})
+    charm = _charm_with_spaces({"metrics": "10.0.0.1", "https": "10.0.0.2"}, listen_metrics=True)
 
     assert charm.metrics_address == "10.0.0.1"
 
 
-def test_metrics_address_falls_back_to_https_space():
-    """The HTTPS space is used when there is no metrics address."""
-    charm = _charm_with_spaces({"https": "10.0.0.2"})
+def test_metrics_address_uses_https_space_for_shared_listener():
+    """Scraping the shared listener uses both its binding and its configured port."""
+    charm = _charm_with_spaces({"metrics": "10.0.0.1", "https": "10.0.0.2"}, https_port=9444)
 
-    assert charm.metrics_address == "10.0.0.2"
+    assert charm.metrics_target == "10.0.0.2:9444"
 
 
 def test_metrics_address_brackets_ipv6():

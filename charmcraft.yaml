@@ -166,6 +166,11 @@ config:
       default: 8443
       description: TCP port for cluster member communication, set at deployment (1-65535)
 
+    lxd-https-port:
+      type: int
+      default: 8443
+      description: TCP port for the remote API when lxd-listen-https is enabled, set at deployment (1-65535)
+
     lxd-init-network:
       type: boolean
       default: true
