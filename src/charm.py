@@ -28,6 +28,7 @@ from ops.charm import (
     ActionEvent,
     CharmBase,
     ConfigChangedEvent,
+    HookEvent,
     InstallEvent,
     RelationBrokenEvent,
     RelationChangedEvent,
@@ -39,11 +40,14 @@ from ops.charm import (
 from ops.framework import StoredState
 from ops.main import main
 from ops.model import (
+    Application,
     ActiveStatus,
     BlockedStatus,
     MaintenanceStatus,
     ModelError,
+    Relation,
     RelationData,
+    Unit,
 )
 
 logger = logging.getLogger(__name__)
@@ -523,6 +527,7 @@ class LxdCharm(CharmBase):
 
         # Space binding changes will trigger this event but won't show up in self.config
         # so those need to be processed even when config_changed() returns nothing
+        old_https_address = self._stored.addresses.get("https", "")
         for listener in ("bgp", "dns", "https", "metrics"):
             # Check if we should listen
             toggle_key: str = f"lxd-listen-{listener}"
@@ -546,6 +551,13 @@ class LxdCharm(CharmBase):
 
             # Save the `lxd-listen-<listener>` toggle value
             self._stored.config[toggle_key] = toggle_value
+
+        https_address = self._stored.addresses.get("https", "")
+        if https_address != old_https_address:
+            if self.config.get("mode") == "cluster":
+                # Notify the leader after this member has applied its listener change.
+                self.set_peer_data_str(self.unit, "https_address", https_address)
+            self._refresh_https_relations(self.model.relations["https"], event)
 
         # Keep the metrics data up to date
         self._update_metrics_target()
@@ -959,6 +971,7 @@ class LxdCharm(CharmBase):
             return
 
         if self.unit.is_leader():
+            self._refresh_https_relations(self.model.relations["https"], event)
             self._leader_issue_join_token(event)
         else:
             self._non_leader_join_cluster(event)
@@ -1151,53 +1164,40 @@ class LxdCharm(CharmBase):
             self.lxd_trust_remove(fingerprint)
 
     def _on_https_relation_changed(self, event: RelationChangedEvent) -> None:
-        """Add the received client certificate to the trusted list.
+        """Publish connection details once the consumer has supplied its certificate."""
+        self._refresh_https_relations([event.relation], event)
 
-        If clustered, only the leader unit needs to take action.
-        """
-        # Relation cannot be rejected so notify the operator if it won't
-        # be usable and don't touch the remote unit data bag at all
-        if not self._stored.config["lxd-listen-https"]:
-            logger.error(
-                "The https relation is not usable (lxd-listen-https=false), "
-                "please update the config and relate again"
-            )
+    def _refresh_https_relations(self, relations: List[Relation], event: HookEvent) -> None:
+        """Reconcile existing HTTPS relations with the applied listener state."""
+        if not relations:
             return
 
-        # In cluster mode, only the leader needs to handle the received cert
-        if self.config.get("mode", "") == "cluster":
+        if self.config.get("mode") == "cluster":
             if not self.unit.is_leader():
                 return
-
-            # Unable to accept certificate because our cluster isn't bootstrapped yet
             if not self._stored.lxd_clustered:
-                logger.debug("Cluster not bootstrapped, deferring")
                 event.defer()
                 return
 
-        # If the remote side is clustered, it will use the app bag
-        # if not clustered, the unit bag will be used
-        d: Dict = {}
-        for bag in (event.app, event.unit):
-            if not bag:
-                continue
+        for relation in relations:
+            self._update_https_relation(relation)
 
-            d = dict(event.relation.data[bag])
-            if d.get("version", "") == "1.0":
-                logger.debug(f"Valid version found in {bag.name}")
-                break
-            else:
-                logger.error(f"Incompatible/missing version found in {bag.name}")
+    def _update_https_relation(self, relation: Relation) -> None:
+        """Withdraw disabled endpoints, or trust the consumer and publish connection details."""
+        owner = self.app if self._stored.lxd_clustered else self.unit
+        if not self._stored.addresses.get("https"):
+            relation.data[owner].pop("addresses", None)
+            return
+
+        clients: List[Union[Application, Unit]]
+        if relation.app and relation.data[relation.app].get("version") == "1.0":
+            clients = [relation.app]
         else:
-            logger.error("No compatible version found in any data bags")
+            clients = [
+                unit for unit in relation.units if relation.data[unit].get("version") == "1.0"
+            ]
+        if not clients:
             return
-
-        cert = d.get("certificate", "")
-        if not cert:
-            logger.error(f"Missing certificate in {bag.name}")
-            return
-
-        projects = d.get("projects", "")
 
         client = pylxd.Client()
         host_env = client.host_info["environment"]
@@ -1216,22 +1216,22 @@ class LxdCharm(CharmBase):
             )
             return
 
-        # Only add the cert if not already trusted
-        cert_name = f"juju-relation-{bag.name}"
-        if not self.lxd_trust_fingerprint(cert_name):
-            if self.lxd_trust_add(cert=cert, name=cert_name, projects=projects):
-                msg = "The client certificate is now trusted"
-                if projects:
-                    msg += f" for the following project(s): {projects}"
-                logger.info(msg)
-            else:
-                msg = "Failed to add the certificate to the trusted list"
-                if projects:
-                    msg += f" for the following project(s): {projects}"
-                logger.error(msg)
-                return
-        else:
-            logger.debug(f"The client certificate ({cert_name=}) was already trusted")
+        trusted = False
+        for bag in clients:
+            data = relation.data[bag]
+            cert = data.get("certificate", "")
+            if not cert:
+                logger.debug(f"Waiting for the certificate from {bag.name}")
+                continue
+            # LXD rejects slashes in new names. Also recognize existing unit certificates.
+            legacy_name = f"juju-relation-{bag.name}"
+            name = legacy_name.replace("/", ".")
+            if self.lxd_trust_fingerprint(name, legacy_name) or self.lxd_trust_add(
+                cert=cert, name=name, projects=data.get("projects", "")
+            ):
+                trusted = True
+        if not trusted:
+            return
 
         addresses_list: List[str] = list(host_env["addresses"])
         if host_env["server_clustered"]:
@@ -1254,14 +1254,8 @@ class LxdCharm(CharmBase):
             "addresses": ",".join(addresses_list),
         }
 
-        # In cluster mode, put the info in the app data bag
-        # otherwise put it in the unit data bag
-        if self._stored.lxd_clustered:
-            event.relation.data[self.app].update(d)
-            logger.debug(f"Connection information put in {self.app.name} app data")
-        else:
-            event.relation.data[self.unit].update(d)
-            logger.debug(f"Connection information put in {self.unit.name} unit data")
+        relation.data[owner].update(d)
+        logger.debug(f"Connection information put in {owner.name} data")
 
     def _on_https_relation_departed(self, event: RelationDepartedEvent) -> None:
         """Remove the client certificate of the departed unit.
@@ -1280,7 +1274,8 @@ class LxdCharm(CharmBase):
             logger.warning("Unable to remove the client certificate of the departed unit")
             return
 
-        fingerprint: str = self.lxd_trust_fingerprint(f"juju-relation-{event.unit.name}")
+        legacy_name = f"juju-relation-{event.unit.name}"
+        fingerprint = self.lxd_trust_fingerprint(legacy_name.replace("/", "."), legacy_name)
         if fingerprint:
             self.lxd_trust_remove(fingerprint)
 
@@ -2459,8 +2454,9 @@ class LxdCharm(CharmBase):
     def lxd_trust_fingerprint(
         self,
         name: str,
+        *aliases: str,
     ) -> str:
-        """Return the fingerprint of the client certificate with the provided name, if trusted.
+        """Return the fingerprint of the trusted certificate matching a name or alias.
 
         Return an empty str otherwise.
         """
@@ -2468,7 +2464,7 @@ class LxdCharm(CharmBase):
         # Request certificate records directly. The URL list can be null on an empty trust store.
         response = client.api.certificates.get(params={"recursion": 1})
         for cert in response.json()["metadata"] or []:
-            if cert.get("name") == name:
+            if cert.get("name") in (name, *aliases):
                 fingerprint: str = cert["fingerprint"]
                 logger.debug(f"The certificate named {name} has the fingerprint: {fingerprint}")
                 return fingerprint

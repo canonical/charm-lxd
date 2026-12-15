@@ -251,16 +251,18 @@ def test_config_changed_applies_all_changed_categories():
 
 @pytest.mark.parametrize(
     ("app_version", "unit_version", "expected_name"),
-    [("2.0", "2.0", None), ("1.0", "1.0", "client"), ("2.0", "1.0", "client/0")],
+    [("2.0", "2.0", None), ("1.0", "1.0", "client"), ("2.0", "1.0", "client.0")],
 )
 def test_https_relation_only_trusts_compatible_bags(app_version, unit_version, expected_name):
     """Reject unsupported bags and prefer the app bag when it is compatible."""
     app, unit = _Bag("client"), _Bag("client/0")
     relation = SimpleNamespace(
+        app=app,
+        units={unit},
         data={
             app: {"version": app_version, "certificate": "app-cert"},
             unit: {"version": unit_version, "certificate": "unit-cert"},
-        }
+        },
     )
     local_unit, local_app = _Bag("lxd/0"), _Bag("lxd")
     relation.data[local_unit] = {}
@@ -268,7 +270,11 @@ def test_https_relation_only_trusts_compatible_bags(app_version, unit_version, e
     trust_add = mock.Mock(return_value=True)
     charm = _FakeCharm(
         config={"mode": "standalone"},
-        _stored=SimpleNamespace(config={"lxd-listen-https": True}, lxd_clustered=False),
+        _stored=SimpleNamespace(
+            config={"lxd-listen-https": True},
+            addresses={"https": "192.0.2.1"},
+            lxd_clustered=False,
+        ),
         unit=local_unit,
         app=local_app,
         lxd_trust_fingerprint=mock.Mock(return_value=""),
@@ -299,18 +305,106 @@ def test_https_relation_only_trusts_compatible_bags(app_version, unit_version, e
         )
 
 
+@pytest.mark.parametrize("clustered", [False, True])
+def test_https_listener_toggle_refreshes_existing_relation(clustered):
+    """Trust waiting clients on enable, withdraw on disable, and recover on the same relation."""
+    app, remote_app = _Bag("lxd"), _Bag("client")
+    unit = mock.Mock()
+    unit.is_leader.return_value = True
+    remote_units = {_Bag("client/0"), _Bag("client/1")}
+    relation = SimpleNamespace(app=remote_app, units=remote_units, data=defaultdict(dict))
+    for remote in remote_units:
+        relation.data[remote] = {"version": "1.0", "certificate": remote.name}
+    local_data = relation.data[app if clustered else unit]
+
+    config = {"mode": "cluster" if clustered else "standalone", "lxd-listen-https": False}
+    stored = SimpleNamespace(
+        config=dict(config),
+        addresses={},
+        lxd_clustered=clustered,
+        lxd_initialized=True,
+        reboot_required="false",
+    )
+    trust_add = mock.Mock(return_value=True)
+    trusted = set()
+    charm = _FakeCharm(
+        config=config,
+        _stored=stored,
+        app=app,
+        unit=unit,
+        model=SimpleNamespace(relations={"https": [relation]}),
+        juju_space_get_address=mock.Mock(return_value="192.0.2.1"),
+        lxd_trust_fingerprint=lambda *names: any(name in trusted for name in names),
+        lxd_trust_add=trust_add,
+        juju_set_proxy=mock.Mock(),
+        _update_metrics_target=mock.Mock(),
+        _update_metrics_endpoint_app_data=mock.Mock(),
+        lxd_update_prometheus_manual_scrape_job=mock.Mock(),
+        config_is_valid=mock.Mock(return_value=True),
+        system_clear_reboot_required=mock.Mock(),
+    )
+    event = mock.Mock(relation=relation)
+    with mock.patch("charm.pylxd.Client") as factory, mock.patch("charm.subprocess.run"):
+        client = factory.return_value
+        client.host_info = {
+            "environment": {
+                "server_name": "node",
+                "server_clustered": clustered,
+                "server_version": "5.21",
+                "addresses": ["192.0.2.1:8443"],
+                "certificate": "server-cert",
+                "certificate_fingerprint": "fingerprint",
+            }
+        }
+        client.cluster.members.all.return_value = []
+
+        charm._on_https_relation_changed(event)
+        assert not local_data
+        trust_add.assert_not_called()
+
+        config["lxd-listen-https"] = True
+        charm._on_charm_config_changed(event)
+        assert local_data["addresses"] == "192.0.2.1:8443"
+        for remote in remote_units:
+            name = "juju-relation-" + remote.name.replace("/", ".")
+            trust_add.assert_any_call(cert=remote.name, name=name, projects="")
+            trusted.add(name)
+        assert trust_add.call_count == 2
+
+        config["lxd-listen-https"] = False
+        with mock.patch.object(charm, "lxd_set_address", return_value=False):
+            charm._on_charm_config_changed(event)
+        assert local_data["addresses"] == "192.0.2.1:8443"
+
+        charm._on_charm_config_changed(event)
+        assert "addresses" not in local_data
+        assert local_data["certificate"] == "server-cert"
+
+        config["lxd-listen-https"] = True
+        charm._on_charm_config_changed(event)
+        assert local_data["addresses"] == "192.0.2.1:8443"
+        assert trust_add.call_count == 2
+
+
 def test_cluster_https_relation_publishes_client_api_endpoints():
     """Clients receive the active HTTPS bindings even when the cluster uses a separate network."""
     app, remote = _Bag("lxd"), _Bag("client")
     unit = mock.Mock()
     charm = _FakeCharm(
         config={"mode": "cluster"},
-        _stored=SimpleNamespace(config={"lxd-listen-https": True}, lxd_clustered=True),
+        _stored=SimpleNamespace(
+            config={"lxd-listen-https": True}, addresses={"https": "192.0.2.1"}, lxd_clustered=True
+        ),
         app=app,
         unit=unit,
         lxd_trust_fingerprint=mock.Mock(return_value="trusted"),
+        _update_metrics_target=mock.Mock(),
+        _update_metrics_endpoint_app_data=mock.Mock(),
+        _leader_issue_join_token=mock.Mock(),
     )
-    relation = SimpleNamespace(data={app: {}, remote: {"version": "1.0", "certificate": "cert"}})
+    relation = SimpleNamespace(
+        app=remote, units=set(), data={app: {}, remote: {"version": "1.0", "certificate": "cert"}}
+    )
     event: Any = SimpleNamespace(app=remote, unit=None, relation=relation)
     with mock.patch("charm.pylxd.Client") as factory:
         client = factory.return_value
@@ -329,11 +423,18 @@ def test_cluster_https_relation_publishes_client_api_endpoints():
             SimpleNamespace(server_name="node2", url="https://10.0.0.2:9443"),
         ]
         client.api.get.return_value.json.return_value = {
-            "metadata": {"environment": {"addresses": ["[2001:db8::2]:9444"]}}
+            "metadata": {"environment": {"addresses": []}}
         }
+        member_env = client.api.get.return_value.json.return_value["metadata"]["environment"]
         charm._on_https_relation_changed(event)
+        assert relation.data[app]["addresses"] == "192.0.2.1:9444"
 
-    client.api.get.assert_called_once_with(params={"target": "node2"})
+        # The leader receives a peer change after the other unit opens its listener.
+        member_env["addresses"] = ["[2001:db8::2]:9444"]
+        charm.model = SimpleNamespace(relations={"https": [relation]})
+        charm._on_cluster_relation_changed(mock.Mock())
+
+    client.api.get.assert_called_with(params={"target": "node2"})
     assert relation.data[app]["addresses"] == "192.0.2.1:9444,[2001:db8::2]:9444"
 
 
@@ -1000,6 +1101,20 @@ def test_show_pending_config_reports_config_changed():
     charm._on_action_show_pending_config(event)
 
     event.set_results.assert_called_once_with({"pending": {"sysctl-tuning": True}})
+
+
+@pytest.mark.parametrize("stored_name", ["juju-relation-client.0", "juju-relation-client/0"])
+def test_https_relation_departed_removes_current_or_legacy_unit_certificate(stored_name):
+    """Units enrolled with either spelling can depart cleanly."""
+    remove = mock.Mock()
+    charm = _FakeCharm(config={"mode": "standalone"}, lxd_trust_remove=remove)
+    with mock.patch("charm.pylxd.Client") as factory:
+        factory.return_value.api.certificates.get.return_value.json.return_value = {
+            "metadata": [{"name": stored_name, "fingerprint": "ABC"}]
+        }
+        charm._on_https_relation_departed(mock.Mock(unit=_Bag("client/0")))
+
+    remove.assert_called_once_with("ABC")
 
 
 def test_https_relation_broken_removes_departed_app_certificate():
