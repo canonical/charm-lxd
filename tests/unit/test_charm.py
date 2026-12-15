@@ -921,6 +921,26 @@ def test_get_client_token_returns_token():
     )
 
 
+@pytest.mark.parametrize(
+    ("certs", "expected"),
+    [
+        (None, ""),
+        ([], ""),
+        (
+            [{"name": "other", "fingerprint": "one"}, {"name": "metrics", "fingerprint": "two"}],
+            "two",
+        ),
+    ],
+)
+def test_trust_fingerprint_reads_certificate_records(certs, expected):
+    """Look up a certificate by name, including on a newly deployed unit."""
+    with mock.patch("charm.pylxd.Client") as factory:
+        get = factory.return_value.api.certificates.get
+        get.return_value.json.return_value = {"metadata": certs}
+        assert _FakeCharm().lxd_trust_fingerprint("metrics") == expected
+    get.assert_called_once_with(params={"recursion": 1})
+
+
 def test_remove_trusted_client_requires_fingerprint():
     """The action fails when the fingerprint parameter is missing."""
     remove = mock.Mock(return_value=True)

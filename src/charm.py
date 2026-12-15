@@ -2465,9 +2465,11 @@ class LxdCharm(CharmBase):
         Return an empty str otherwise.
         """
         client = pylxd.Client()
-        for c in client.certificates.all():
-            if c.name == name:
-                fingerprint: str = c.fingerprint
+        # Request certificate records directly. The URL list can be null on an empty trust store.
+        response = client.api.certificates.get(params={"recursion": 1})
+        for cert in response.json()["metadata"] or []:
+            if cert.get("name") == name:
+                fingerprint: str = cert["fingerprint"]
                 logger.debug(f"The certificate named {name} has the fingerprint: {fingerprint}")
                 return fingerprint
         return ""
