@@ -157,7 +157,7 @@ jobs:
           . .github/scripts/ci-helpers.sh
 
           echo "==> Test 22.04 charm in standalone mode"
-          juju deploy ./lxd_ubuntu@22.04-amd64.charm --num-units 1 --config lxd-listen-https=true --config snap-channel="5.0/stable"
+          juju deploy ./lxd_ubuntu@22.04-amd64.charm --num-units 1 --config lxd-listen-https=true --config lxd-metrics-port=9101 --config snap-channel="5.0/stable"
           juju deploy ./https-client_ubuntu@24.04-amd64.charm
           juju relate https-client lxd
           waitForApps lxd https-client
@@ -217,8 +217,9 @@ jobs:
           juju wait-for application lxd --query='status=="active"'
           juju status
           echo "==> check that the dns, bgp, https and metrics ports are opened"
-          OPENED_PORTS="$(juju exec --unit lxd/leader "opened-ports" | grep -cE '^(53|179|8443|9100)/tcp$')"
+          OPENED_PORTS="$(juju exec --unit lxd/leader "opened-ports" | grep -cE '^(53|179|8443|9101)/tcp$')"
           [ "$OPENED_PORTS" -eq 4 ]
+          juju exec --unit lxd/leader -- lxc config get core.metrics_address | grep -E ':9101$'
           echo "==> close the dns, bgp and metrics ports"
           juju config lxd lxd-listen-dns=false lxd-listen-bgp=false lxd-listen-metrics=false
           juju wait-for application lxd --query='status=="active"'
