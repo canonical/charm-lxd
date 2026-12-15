@@ -201,6 +201,11 @@ config:
       default: false
       description: Enable/disable the metrics endpoint
 
+    lxd-metrics-port:
+      type: int
+      default: 9100
+      description: TCP port for the dedicated metrics endpoint when lxd-listen-metrics is enabled, set at deployment (1-65535)
+
     lxd-preseed:
       type: string
       description: Pass a YAML configuration to `lxd init` on initial start

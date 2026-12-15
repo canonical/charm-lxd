@@ -113,6 +113,8 @@ class LxdCharm(CharmBase):
         "metrics": 9100,
     }
 
+    configurable_listeners = ("https", "metrics")
+
     def __init__(self, *args):
         """Initialize charm's variables."""
         super().__init__(*args)
@@ -206,17 +208,17 @@ class LxdCharm(CharmBase):
             self._on_metrics_endpoint_relation_departed,
         )
 
-    @property
-    def https_port(self) -> int:
-        """Return the client API port selected during initialization."""
-        return int(self._stored.config.get("lxd-https-port", self.ports["https"]))
+    def _listener_port(self, listener: str) -> int:
+        """Return the initialized port for a listener."""
+        if listener in self.configurable_listeners:
+            return int(self._stored.config.get(f"lxd-{listener}-port", self.ports[listener]))
+        return self.ports[listener]
 
     @property
     def metrics_port(self) -> int:
         """Return the port to use for metrics collection."""
-        if self.config["lxd-listen-metrics"]:
-            return self.ports["metrics"]
-        return self.https_port
+        listener = "metrics" if self.config["lxd-listen-metrics"] else "https"
+        return self._listener_port(listener)
 
     @property
     def metrics_address(self) -> str:
@@ -523,8 +525,8 @@ class LxdCharm(CharmBase):
             toggle_key: str = f"lxd-listen-{listener}"
             toggle_value: str = self.config.get(toggle_key, "")
             if toggle_value:
-                # Installation may have been deferred before the HTTPS port was validated.
-                if listener == "https" and not self._stored.lxd_initialized:
+                # Installation may have been deferred before the port was validated.
+                if listener in self.configurable_listeners and not self._stored.lxd_initialized:
                     continue
                 space_addr: str = self.juju_space_get_address(listener)
 
@@ -669,8 +671,9 @@ class LxdCharm(CharmBase):
             logger.info("Nothing to upgrade as LXD is not initialized yet")
             return
 
-        # Earlier charm revisions always used the default client API port.
-        self._stored.config.setdefault("lxd-https-port", self.ports["https"])
+        # Older revisions used the default port for listeners without a stored setting.
+        for listener in self.configurable_listeners:
+            self._stored.config.setdefault(f"lxd-{listener}-port", self.ports[listener])
 
         # If LXD was initialized and new `lxd-*` keys are introduced on
         # upgrades, those will need to be taken as-is (with a warning) because
@@ -1546,7 +1549,7 @@ class LxdCharm(CharmBase):
                 self.unit_blocked(f"Can't modify lxd- keys after initialization: {k}")
                 return False
 
-        for key in ("lxd-cluster-port", "lxd-https-port"):
+        for key in ("lxd-cluster-port", "lxd-https-port", "lxd-metrics-port"):
             if not 1 <= int(self.config[key]) <= 65535:
                 self.unit_blocked(f"{key} must be between 1 and 65535")
                 return False
@@ -2281,7 +2284,9 @@ class LxdCharm(CharmBase):
 
         # Done with the initialization
         self._stored.config["lxd-cluster-port"] = cluster_port
-        self._stored.config["lxd-https-port"] = self.config["lxd-https-port"]
+        for listener in self.configurable_listeners:
+            key = f"lxd-{listener}-port"
+            self._stored.config[key] = self.config[key]
         self._stored.config["mode"] = mode
         self._stored.config["lxd-preseed"] = preseed
         self._stored.config["lxd-init-storage"] = init_storage
@@ -2368,8 +2373,12 @@ class LxdCharm(CharmBase):
             logger.error(msg)
             return False
 
-        port = self.https_port if listener == "https" else self.ports[listener]
-        endpoint = _format_endpoint(addr, port) if listener == "https" and addr else addr
+        port = self._listener_port(listener)
+        endpoint = (
+            _format_endpoint(addr, port)
+            if addr and listener in self.configurable_listeners
+            else addr
+        )
         if addr:
             msg = f"Configuring core.{listener}_address ({endpoint})"
         else:
