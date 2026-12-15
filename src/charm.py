@@ -1192,7 +1192,10 @@ class LxdCharm(CharmBase):
     def _update_https_relation(self, relation: Relation) -> None:
         """Withdraw disabled endpoints, or trust the consumer and publish connection details."""
         owner = self.app if self._stored.lxd_clustered else self.unit
-        if not self._stored.addresses.get("https"):
+        local_listener = self._stored.addresses.get("https")
+        if not local_listener and not (
+            self._stored.lxd_clustered and self.config.get("lxd-listen-https")
+        ):
             relation.data[owner].pop("addresses", None)
             return
 
@@ -1225,6 +1228,23 @@ class LxdCharm(CharmBase):
             )
             return
 
+        addresses_list: List[str] = list(host_env["addresses"]) if local_listener else []
+        if host_env["server_clustered"]:
+            # Member URLs use the cluster binding. Ask each member for its client API endpoints.
+            for member in client.cluster.members.all():
+                if member.server_name == host_env["server_name"]:
+                    continue
+                try:
+                    response = client.api.get(params={"target": member.server_name})
+                except pylxd.exceptions.LXDAPIException as e:
+                    logger.warning(f"Unable to get HTTPS addresses for {member.server_name}: {e}")
+                    continue
+                addresses_list.extend(response.json()["metadata"]["environment"]["addresses"])
+
+        if not addresses_list:
+            relation.data[owner].pop("addresses", None)
+            return
+
         all_trusted = True
         for bag in clients:
             data = relation.data[bag]
@@ -1240,19 +1260,6 @@ class LxdCharm(CharmBase):
         if not all_trusted:
             relation.data[owner].pop("addresses", None)
             return
-
-        addresses_list: List[str] = list(host_env["addresses"])
-        if host_env["server_clustered"]:
-            # Member URLs use the cluster binding. Ask each member for its client API endpoints.
-            for member in client.cluster.members.all():
-                if member.server_name == host_env["server_name"]:
-                    continue
-                try:
-                    response = client.api.get(params={"target": member.server_name})
-                except pylxd.exceptions.LXDAPIException as e:
-                    logger.warning(f"Unable to get HTTPS addresses for {member.server_name}: {e}")
-                    continue
-                addresses_list.extend(response.json()["metadata"]["environment"]["addresses"])
 
         d = {
             "version": "1.0",

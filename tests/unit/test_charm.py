@@ -305,7 +305,7 @@ def test_https_relation_only_trusts_compatible_bags(app_version, unit_version, e
         "environment": {
             "server_version": "5.21",
             "server_clustered": False,
-            "addresses": [],
+            "addresses": ["192.0.2.1:8443"],
             "certificate": "server-cert",
             "certificate_fingerprint": "fingerprint",
         }
@@ -483,14 +483,17 @@ def test_https_refresh_failure_does_not_block_cluster_join():
     event.defer.assert_called_once_with()
 
 
-def test_cluster_https_relation_publishes_client_api_endpoints():
+@pytest.mark.parametrize("leader_address", ["192.0.2.1", ""])
+def test_cluster_https_relation_publishes_client_api_endpoints(leader_address):
     """Clients receive the active HTTPS bindings even when the cluster uses a separate network."""
     app, remote = _Bag("lxd"), _Bag("client")
     unit = mock.Mock()
     charm = _FakeCharm(
-        config={"mode": "cluster"},
+        config={"mode": "cluster", "lxd-listen-https": True},
         _stored=SimpleNamespace(
-            config={"lxd-listen-https": True}, addresses={"https": "192.0.2.1"}, lxd_clustered=True
+            config={"lxd-listen-https": True},
+            addresses={"https": leader_address},
+            lxd_clustered=True,
         ),
         app=app,
         unit=unit,
@@ -524,7 +527,8 @@ def test_cluster_https_relation_publishes_client_api_endpoints():
         }
         member_env = client.api.get.return_value.json.return_value["metadata"]["environment"]
         charm._on_https_relation_changed(event)
-        assert relation.data[app]["addresses"] == "192.0.2.1:9444"
+        local_endpoints = ["192.0.2.1:9444"] if leader_address else []
+        assert relation.data[app].get("addresses", "") == ",".join(local_endpoints)
 
         # The leader receives a peer change after the other unit opens its listener.
         member_env["addresses"] = ["[2001:db8::2]:9444"]
@@ -532,7 +536,7 @@ def test_cluster_https_relation_publishes_client_api_endpoints():
         charm._on_cluster_relation_changed(mock.Mock())
 
     client.api.get.assert_called_with(params={"target": "node2"})
-    assert relation.data[app]["addresses"] == "192.0.2.1:9444,[2001:db8::2]:9444"
+    assert relation.data[app]["addresses"] == ",".join([*local_endpoints, "[2001:db8::2]:9444"])
 
 
 @pytest.mark.parametrize(
