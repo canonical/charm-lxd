@@ -43,6 +43,15 @@ set `lxd-cluster-port` at deployment, for example:
 juju deploy ch:lxd --num-units 3 --config mode=cluster --config lxd-cluster-port=9443
 ```
 
+To enable the client HTTPS API on port 9444 while using port 9443 for cluster
+communication, set both ports at deployment. The API defaults to port 8443
+and can be enabled or disabled later with `lxd-listen-https`.
+
+```shell
+juju deploy ch:lxd --num-units 3 --config mode=cluster --config lxd-cluster-port=9443 \
+    --config lxd-listen-https=true --config lxd-https-port=9444
+```
+
 ## Resources
 
 For debugging purposes, the charm allows sideloading a LXD binary (`lxd-binary`) or a full LXD snap (`lxd-snap`) by attaching resources at deploy time or later on. Both resources also accept tarballs containing architecture specific assets to support mixed architecture deployments. Those tarballs need to contain files at the root named as lxd_${ARCH} for the `lxd-binary` resource and lxd_${ARCH}.snap for the `lxd-snap` resource.
