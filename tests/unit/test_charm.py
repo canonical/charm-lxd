@@ -203,11 +203,17 @@ def test_config_changed_applies_all_changed_categories():
         "sysctl-tuning": True,
         "kernel-hardening": True,
         "snap-config-foo": True,
+        "lxd-listen-https": True,
+        "lxd-listen-metrics": True,
     }
-    stored = SimpleNamespace(config={}, addresses={}, reboot_required="false")
+    stored = SimpleNamespace(
+        config={}, addresses={}, reboot_required="false", lxd_initialized=False
+    )
     charm = _FakeCharm(
         config=config,
         _stored=stored,
+        juju_space_get_address=mock.Mock(return_value="192.0.2.1"),
+        lxd_set_address=mock.Mock(return_value=True),
         juju_set_proxy=mock.Mock(),
         unit=mock.Mock(is_leader=mock.Mock(return_value=True)),
         _update_metrics_target=mock.Mock(),
@@ -234,6 +240,15 @@ def test_config_changed_applies_all_changed_categories():
         )
     event: Any = SimpleNamespace(defer=mock.Mock())
 
+    charm._on_charm_config_changed(event)
+    event.defer.assert_called_once_with()
+    set_address = charm.lxd_set_address
+    assert isinstance(set_address, mock.Mock)
+    set_address.assert_not_called()
+    assert not stored.config
+
+    stored.lxd_initialized = True
+    event.defer.reset_mock()
     with mock.patch("charm.os.path.exists", return_value=False):
         charm._on_charm_config_changed(event)
 
@@ -246,6 +261,10 @@ def test_config_changed_applies_all_changed_categories():
     ):
         getattr(charm, method).assert_called_once_with()
     assert charm.config_changed() == {}
+    assert set_address.call_args_list == [
+        mock.call("https", "192.0.2.1"),
+        mock.call("metrics", "192.0.2.1"),
+    ]
     event.defer.assert_not_called()
 
 

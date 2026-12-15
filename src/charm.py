@@ -517,6 +517,11 @@ class LxdCharm(CharmBase):
         while others are changable, sometimes requiring
         a service reload or even a machine reboot.
         """
+        if not self._stored.lxd_initialized:
+            # Installation may have been deferred. Replay this hook after the ports are validated.
+            event.defer()
+            return
+
         logger.info("Updating charm config")
 
         error = False
@@ -533,9 +538,6 @@ class LxdCharm(CharmBase):
             toggle_key: str = f"lxd-listen-{listener}"
             toggle_value: str = self.config.get(toggle_key, "")
             if toggle_value:
-                # Installation may have been deferred before the port was validated.
-                if listener in self.configurable_listeners and not self._stored.lxd_initialized:
-                    continue
                 space_addr: str = self.juju_space_get_address(listener)
 
                 # Configure a listener or update it if needed
