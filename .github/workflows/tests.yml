@@ -171,14 +171,15 @@ jobs:
           juju exec --unit lxd/leader -- lxc config trust list --format csv
 
           echo "==> confirm lxd now trusts the client cert"
-          juju exec --unit lxd/leader -- lxc config trust list --format csv | grep -E ",juju-relation-https-client/[0-9]+,"
+          CERT_NAME="juju-relation-https-client.0"
+          juju exec --unit lxd/leader -- lxc config trust list --format csv | grep -F "client,${CERT_NAME},"
 
           echo "==> break the relationship to have the client cert removed"
           juju remove-relation https-client lxd
           waitForApps lxd https-client
 
           echo "==> check that the client cert was not left behind"
-          ! juju exec --unit lxd/leader -- lxc config trust list --format csv | grep -E ",juju-relation-https-client/[0-9]+," || false
+          ! juju exec --unit lxd/leader -- lxc config trust list --format csv | grep -F "client,${CERT_NAME}," || false
 
           echo "==> check the proxy config was applied"
           # This also deals with the "first use" banner that would otherwise interfere with the tests
@@ -195,14 +196,14 @@ jobs:
           waitForApps lxd https-client
 
           echo "==> check that the client cert is now restricted"
-          FINGERPRINT="$(juju exec --unit lxd/leader -- lxc config trust list --format csv | awk -F, '/,juju-relation-https-client/ {print $4}')"
+          FINGERPRINT="$(juju exec --unit lxd/leader -- lxc config trust list --format csv | awk -F, -v name="$CERT_NAME" '$2 == name {print $4}')"
           juju exec --unit lxd/leader -- lxc config trust show "$FINGERPRINT"
           juju exec --unit lxd/leader -- lxc config trust show "$FINGERPRINT" | grep -xF 'restricted: true'
 
           echo "==> removing the https-client application will break the relation causing the removal of the cert"
           juju remove-application --no-prompt https-client
           waitForApps lxd
-          ! juju exec --unit lxd/leader -- lxc config trust list --format csv | grep -E ",juju-relation-https-client/[0-9]+," || false
+          ! juju exec --unit lxd/leader -- lxc config trust list --format csv | grep -F "client,${CERT_NAME}," || false
           juju status --relations
 
           echo "==> check the proxy config was undone"
