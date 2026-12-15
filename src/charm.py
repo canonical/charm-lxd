@@ -1207,12 +1207,18 @@ class LxdCharm(CharmBase):
         else:
             logger.debug(f"The client certificate ({cert_name=}) was already trusted")
 
-        addresses_list: List[str] = []
+        addresses_list: List[str] = list(host_env["addresses"])
         if host_env["server_clustered"]:
+            # Member URLs use the cluster binding. Ask each member for its client API endpoints.
             for member in client.cluster.members.all():
-                addresses_list.append(member.url.replace("https://", ""))
-        else:
-            addresses_list = host_env["addresses"]
+                if member.server_name == host_env["server_name"]:
+                    continue
+                try:
+                    response = client.api.get(params={"target": member.server_name})
+                except pylxd.exceptions.LXDAPIException as e:
+                    logger.warning(f"Unable to get HTTPS addresses for {member.server_name}: {e}")
+                    continue
+                addresses_list.extend(response.json()["metadata"]["environment"]["addresses"])
 
         d = {
             "version": "1.0",

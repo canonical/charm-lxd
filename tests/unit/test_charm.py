@@ -284,6 +284,44 @@ def test_https_relation_only_trusts_compatible_bags(app_version, unit_version, e
         )
 
 
+def test_cluster_https_relation_publishes_client_api_endpoints():
+    """Clients receive the active HTTPS bindings even when the cluster uses a separate network."""
+    app, remote = _Bag("lxd"), _Bag("client")
+    unit = mock.Mock()
+    charm = _FakeCharm(
+        config={"mode": "cluster"},
+        _stored=SimpleNamespace(config={"lxd-listen-https": True}, lxd_clustered=True),
+        app=app,
+        unit=unit,
+        lxd_trust_fingerprint=mock.Mock(return_value="trusted"),
+    )
+    relation = SimpleNamespace(data={app: {}, remote: {"version": "1.0", "certificate": "cert"}})
+    event: Any = SimpleNamespace(app=remote, unit=None, relation=relation)
+    with mock.patch("charm.pylxd.Client") as factory:
+        client = factory.return_value
+        client.host_info = {
+            "environment": {
+                "server_clustered": True,
+                "server_name": "node1",
+                "server_version": "5.21",
+                "certificate": "server-cert",
+                "certificate_fingerprint": "fingerprint",
+                "addresses": ["192.0.2.1:9444"],
+            }
+        }
+        client.cluster.members.all.return_value = [
+            SimpleNamespace(server_name="node1", url="https://10.0.0.1:9443"),
+            SimpleNamespace(server_name="node2", url="https://10.0.0.2:9443"),
+        ]
+        client.api.get.return_value.json.return_value = {
+            "metadata": {"environment": {"addresses": ["[2001:db8::2]:9444"]}}
+        }
+        charm._on_https_relation_changed(event)
+
+    client.api.get.assert_called_once_with(params={"target": "node2"})
+    assert relation.data[app]["addresses"] == "192.0.2.1:9444,[2001:db8::2]:9444"
+
+
 @pytest.mark.parametrize(
     ("endpoints", "current_url", "expected_url", "writes"),
     [
