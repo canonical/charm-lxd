@@ -53,7 +53,8 @@ juju deploy ch:lxd --num-units 3 --config mode=cluster --config lxd-cluster-port
 ```
 
 To scrape metrics on a dedicated port, set `lxd-metrics-port` at deployment and
-enable `lxd-listen-metrics`. The dedicated port defaults to 9100.
+enable `lxd-listen-metrics`. The dedicated port defaults to 9100 and must differ from the
+HTTPS port and, in cluster mode, the cluster port.
 
 ```shell
 juju deploy ch:lxd --config lxd-listen-metrics=true --config lxd-metrics-port=9100

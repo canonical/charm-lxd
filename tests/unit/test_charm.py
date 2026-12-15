@@ -604,6 +604,32 @@ def test_invalid_port_defers_install(key, port):
     event.defer.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    ("mode", "key"), [("standalone", "lxd-https-port"), ("cluster", "lxd-cluster-port")]
+)
+def test_metrics_port_collision_defers_install(mode, key):
+    """Reject colliding ports before initialization, even with metrics initially disabled."""
+    config = {
+        "mode": mode,
+        "lxd-https-port": 8443,
+        "lxd-cluster-port": 9443,
+        "lxd-metrics-port": 9100,
+    }
+    config["lxd-metrics-port"] = config[key]
+    charm = _FakeCharm(
+        config=config,
+        _stored=SimpleNamespace(config={}, lxd_initialized=False),
+        model=SimpleNamespace(storages={}),
+        unit=mock.Mock(),
+    )
+    event = mock.Mock()
+    charm._on_charm_install(event)
+    event.defer.assert_called_once_with()
+    assert charm.unit.status == BlockedStatus(f"lxd-metrics-port must differ from {key}")
+    config["lxd-metrics-port"] = 9100
+    assert charm.config_is_valid()
+
+
 @pytest.mark.parametrize("key", ["lxd-cluster-port", "lxd-https-port", "lxd-metrics-port"])
 def test_port_upgrade(key):
     """Older units adopt the default, and later upgrades preserve the initialized port."""

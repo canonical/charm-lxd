@@ -1559,6 +1559,17 @@ class LxdCharm(CharmBase):
                 self.unit_blocked(f"{key} must be between 1 and 65535")
                 return False
 
+        # These ports are fixed at deployment. Reserve the dedicated metrics port even
+        # when its listener is disabled so the operator can safely enable it later.
+        if not self._stored.lxd_initialized:
+            api_ports = ["lxd-https-port"]
+            if self.config.get("mode") == "cluster":
+                api_ports.append("lxd-cluster-port")
+            for key in api_ports:
+                if self.config["lxd-metrics-port"] == self.config[key]:
+                    self.unit_blocked(f"lxd-metrics-port must differ from {key}")
+                    return False
+
         # If lxd-preseed is set, ensure it's valid YAML. Allowed in any mode.
         preseed: str = self.config.get("lxd-preseed", "")
         if preseed:
