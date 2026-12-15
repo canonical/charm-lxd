@@ -1245,19 +1245,18 @@ class LxdCharm(CharmBase):
             relation.data[owner].pop("addresses", None)
             return
 
-        all_trusted = True
+        # Addresses are shared by the consumer units; LXD authenticates each one separately.
+        any_trusted = False
         for bag in clients:
             data = relation.data[bag]
             # LXD rejects slashes in new names. Also recognize existing unit certificates.
             legacy_name = f"juju-relation-{bag.name}"
             name = legacy_name.replace("/", ".")
-            if self.lxd_trust_fingerprint(name, legacy_name):
-                continue
-            if not self.lxd_trust_add(
+            if self.lxd_trust_fingerprint(name, legacy_name) or self.lxd_trust_add(
                 cert=data["certificate"], name=name, projects=data.get("projects", "")
             ):
-                all_trusted = False
-        if not all_trusted:
+                any_trusted = True
+        if not any_trusted:
             relation.data[owner].pop("addresses", None)
             return
 
@@ -1294,7 +1293,7 @@ class LxdCharm(CharmBase):
         if fingerprint:
             self.lxd_trust_remove(fingerprint)
 
-        # A unit whose enrollment failed may have been the last one blocking publication.
+        # Check whether any remaining consumer still has a trusted certificate.
         if event.relation.units and event.departing_unit != self.unit:
             self._update_https_relation(event.relation)
 
@@ -2475,8 +2474,8 @@ class LxdCharm(CharmBase):
             client.certificates.create(**config)
         except pylxd.exceptions.Conflict:
             logger.debug(f"Certificate for {name} already trusted")
-        except pylxd.exceptions.LXDAPIException as e:
-            logger.error(f"Failed to add certificated: {e}")
+        except (ValueError, pylxd.exceptions.LXDAPIException) as e:
+            logger.error(f"Failed to trust certificate for {name}: {e}")
             return False
 
         return True

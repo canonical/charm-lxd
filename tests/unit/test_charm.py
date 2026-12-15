@@ -414,9 +414,11 @@ def test_https_listener_toggle_refreshes_existing_relation(clustered):
         assert trust_add.call_count == 2
 
 
-@pytest.mark.parametrize("recovery", ["correct-certificate", "remove-unit"])
-def test_https_relation_withdraws_addresses_until_clients_are_trusted(recovery):
-    """An enrollment failure withdraws addresses until it is corrected or the unit leaves."""
+@pytest.mark.parametrize(
+    "next_change", ["correct-certificate", "remove-untrusted", "remove-trusted"]
+)
+def test_https_relation_serves_trusted_clients_after_enrollment_failure(next_change, caplog):
+    """A malformed certificate affects only its owner while other clients remain trusted."""
     local, enrolled, joining = _Bag("lxd/0"), _Bag("client/0"), _Bag("client/1")
     address = "192.0.2.1:8443"
     relation = SimpleNamespace(
@@ -427,13 +429,12 @@ def test_https_relation_withdraws_addresses_until_clients_are_trusted(recovery):
     relation.data[local] = {"addresses": address, "certificate": "server-cert"}
     relation.data[enrolled] = {"version": "1.0", "certificate": "trusted-cert"}
     relation.data[joining] = {"version": "1.0", "certificate": "invalid-cert"}
-    add = mock.Mock(side_effect=lambda cert, **kwargs: cert == "corrected-cert")
     charm = _FakeCharm(
         config={"mode": "standalone"},
         _stored=SimpleNamespace(addresses={"https": address}, lxd_clustered=False),
         unit=local,
         lxd_trust_fingerprint=lambda name, *aliases: "fingerprint" if name.endswith(".0") else "",
-        lxd_trust_add=add,
+        lxd_trust_remove=mock.Mock(),
     )
     event = mock.Mock(relation=relation, unit=joining, departing_unit=joining)
     with mock.patch("charm.pylxd.Client") as factory:
@@ -446,21 +447,28 @@ def test_https_relation_withdraws_addresses_until_clients_are_trusted(recovery):
                 "certificate_fingerprint": "fingerprint",
             }
         }
+        create = factory.return_value.certificates.create
+        create.side_effect = lambda **kwargs: x509.load_pem_x509_certificate(kwargs["cert_data"])
         charm._on_https_relation_changed(event)
-        add.assert_called_once_with(
-            cert="invalid-cert", name="juju-relation-client.1", projects=""
-        )
-        assert "addresses" not in relation.data[local]
+        assert create.call_count == 1
+        assert "Failed to trust certificate for juju-relation-client.1" in caplog.text
+        assert relation.data[local]["addresses"] == address
         assert relation.data[local]["certificate"] == "server-cert"
 
-        if recovery == "correct-certificate":
-            relation.data[joining]["certificate"] = "corrected-cert"
+        if next_change == "correct-certificate":
+            relation.data[joining]["certificate"] = _self_signed_pem()
             charm._on_https_relation_changed(event)
         else:
-            relation.units.remove(joining)
-            charm._on_https_relation_departed(event)
+            leaving = enrolled if next_change == "remove-trusted" else joining
+            relation.units.remove(leaving)
+            charm._on_https_relation_departed(
+                mock.Mock(relation=relation, unit=leaving, departing_unit=leaving)
+            )
 
-        assert relation.data[local]["addresses"] == address
+        if next_change == "remove-trusted":
+            assert "addresses" not in relation.data[local]
+        else:
+            assert relation.data[local]["addresses"] == address
 
 
 def test_https_refresh_failure_does_not_block_cluster_join():
