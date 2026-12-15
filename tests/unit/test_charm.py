@@ -386,6 +386,55 @@ def test_https_listener_toggle_refreshes_existing_relation(clustered):
         assert trust_add.call_count == 2
 
 
+@pytest.mark.parametrize("recovery", ["correct-certificate", "remove-unit"])
+def test_https_relation_withdraws_addresses_until_clients_are_trusted(recovery):
+    """An enrollment failure withdraws addresses until it is corrected or the unit leaves."""
+    local, enrolled, joining = _Bag("lxd/0"), _Bag("client/0"), _Bag("client/1")
+    address = "192.0.2.1:8443"
+    relation = SimpleNamespace(
+        app=_Bag("client"),
+        units={enrolled, joining},
+        data=defaultdict(dict),
+    )
+    relation.data[local] = {"addresses": address, "certificate": "server-cert"}
+    relation.data[enrolled] = {"version": "1.0", "certificate": "trusted-cert"}
+    relation.data[joining] = {"version": "1.0", "certificate": "invalid-cert"}
+    add = mock.Mock(side_effect=lambda cert, **kwargs: cert == "corrected-cert")
+    charm = _FakeCharm(
+        config={"mode": "standalone"},
+        _stored=SimpleNamespace(addresses={"https": address}, lxd_clustered=False),
+        unit=local,
+        lxd_trust_fingerprint=lambda name, *aliases: "fingerprint" if name.endswith(".0") else "",
+        lxd_trust_add=add,
+    )
+    event = mock.Mock(relation=relation, unit=joining, departing_unit=joining)
+    with mock.patch("charm.pylxd.Client") as factory:
+        factory.return_value.host_info = {
+            "environment": {
+                "server_version": "6.0",
+                "server_clustered": False,
+                "addresses": [address],
+                "certificate": "server-cert",
+                "certificate_fingerprint": "fingerprint",
+            }
+        }
+        charm._on_https_relation_changed(event)
+        add.assert_called_once_with(
+            cert="invalid-cert", name="juju-relation-client.1", projects=""
+        )
+        assert "addresses" not in relation.data[local]
+        assert relation.data[local]["certificate"] == "server-cert"
+
+        if recovery == "correct-certificate":
+            relation.data[joining]["certificate"] = "corrected-cert"
+            charm._on_https_relation_changed(event)
+        else:
+            relation.units.remove(joining)
+            charm._on_https_relation_departed(event)
+
+        assert relation.data[local]["addresses"] == address
+
+
 def test_cluster_https_relation_publishes_client_api_endpoints():
     """Clients receive the active HTTPS bindings even when the cluster uses a separate network."""
     app, remote = _Bag("lxd"), _Bag("client")
@@ -1112,7 +1161,9 @@ def test_https_relation_departed_removes_current_or_legacy_unit_certificate(stor
         factory.return_value.api.certificates.get.return_value.json.return_value = {
             "metadata": [{"name": stored_name, "fingerprint": "ABC"}]
         }
-        charm._on_https_relation_departed(mock.Mock(unit=_Bag("client/0")))
+        charm._on_https_relation_departed(
+            mock.Mock(unit=_Bag("client/0"), relation=mock.Mock(units=set()))
+        )
 
     remove.assert_called_once_with("ABC")
 

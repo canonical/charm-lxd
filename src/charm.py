@@ -1196,7 +1196,9 @@ class LxdCharm(CharmBase):
             clients = [
                 unit for unit in relation.units if relation.data[unit].get("version") == "1.0"
             ]
+        clients = [bag for bag in clients if relation.data[bag].get("certificate")]
         if not clients:
+            relation.data[owner].pop("addresses", None)
             return
 
         client = pylxd.Client()
@@ -1216,21 +1218,20 @@ class LxdCharm(CharmBase):
             )
             return
 
-        trusted = False
+        all_trusted = True
         for bag in clients:
             data = relation.data[bag]
-            cert = data.get("certificate", "")
-            if not cert:
-                logger.debug(f"Waiting for the certificate from {bag.name}")
-                continue
             # LXD rejects slashes in new names. Also recognize existing unit certificates.
             legacy_name = f"juju-relation-{bag.name}"
             name = legacy_name.replace("/", ".")
-            if self.lxd_trust_fingerprint(name, legacy_name) or self.lxd_trust_add(
-                cert=cert, name=name, projects=data.get("projects", "")
+            if self.lxd_trust_fingerprint(name, legacy_name):
+                continue
+            if not self.lxd_trust_add(
+                cert=data["certificate"], name=name, projects=data.get("projects", "")
             ):
-                trusted = True
-        if not trusted:
+                all_trusted = False
+        if not all_trusted:
+            relation.data[owner].pop("addresses", None)
             return
 
         addresses_list: List[str] = list(host_env["addresses"])
@@ -1278,6 +1279,10 @@ class LxdCharm(CharmBase):
         fingerprint = self.lxd_trust_fingerprint(legacy_name.replace("/", "."), legacy_name)
         if fingerprint:
             self.lxd_trust_remove(fingerprint)
+
+        # A unit whose enrollment failed may have been the last one blocking publication.
+        if event.relation.units and event.departing_unit != self.unit:
+            self._update_https_relation(event.relation)
 
     def _on_loki_push_api_endpoint_joined(self, event: RelationJoinedEvent):
         """Configure LXD to send logs to Loki."""
