@@ -555,11 +555,11 @@ class LxdCharm(CharmBase):
             self._stored.config[toggle_key] = toggle_value
 
         https_address = self._stored.addresses.get("https", "")
-        if https_address != old_https_address:
-            if self.config.get("mode") == "cluster":
-                # Notify the leader after this member has applied its listener change.
-                self.set_peer_data_str(self.unit, "https_address", https_address)
-            self._refresh_https_relations(self.model.relations["https"], event)
+        if https_address != old_https_address and self.config.get("mode") == "cluster":
+            # Notify the leader after this member has applied its listener change.
+            self.set_peer_data_str(self.unit, "https_address", https_address)
+        # A deferred hook may already have applied the listener before the cluster was ready.
+        self._refresh_https_relations(self.model.relations["https"], event)
 
         # Keep the metrics data up to date
         self._update_metrics_target()

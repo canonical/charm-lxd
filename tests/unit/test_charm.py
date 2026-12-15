@@ -212,6 +212,7 @@ def test_config_changed_applies_all_changed_categories():
     charm = _FakeCharm(
         config=config,
         _stored=stored,
+        model=SimpleNamespace(relations={"https": []}),
         juju_space_get_address=mock.Mock(return_value="192.0.2.1"),
         lxd_set_address=mock.Mock(return_value=True),
         juju_set_proxy=mock.Mock(),
@@ -382,6 +383,14 @@ def test_https_listener_toggle_refreshes_existing_relation(clustered):
         trust_add.assert_not_called()
 
         config["lxd-listen-https"] = True
+        if clustered:
+            stored.lxd_clustered = False
+            charm._on_charm_config_changed(event)
+            event.defer.assert_called_once_with()
+            assert stored.addresses["https"] == "192.0.2.1"
+            assert not local_data
+            stored.lxd_clustered = True
+
         charm._on_charm_config_changed(event)
         assert local_data["addresses"] == "192.0.2.1:8443"
         for remote in remote_units:
