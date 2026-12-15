@@ -215,10 +215,14 @@ class LxdCharm(CharmBase):
         return self.ports[listener]
 
     @property
+    def _metrics_listener(self) -> str:
+        """Select the listener using the last successfully applied metrics toggle."""
+        return "metrics" if self._stored.config.get("lxd-listen-metrics") else "https"
+
+    @property
     def metrics_port(self) -> int:
         """Return the port to use for metrics collection."""
-        listener = "metrics" if self.config["lxd-listen-metrics"] else "https"
-        return self._listener_port(listener)
+        return self._listener_port(self._metrics_listener)
 
     @property
     def metrics_address(self) -> str:
@@ -227,8 +231,7 @@ class LxdCharm(CharmBase):
         First check if there is a dedicated metrics endpoint and fallback to the generic https
         listener where metrics are also available.
         """
-        space = "metrics" if self.config["lxd-listen-metrics"] else "https"
-        addr = self.juju_space_get_address(space)
+        addr = self.juju_space_get_address(self._metrics_listener)
         if not addr:
             return ""
 
@@ -546,6 +549,8 @@ class LxdCharm(CharmBase):
 
         # Keep the metrics data up to date
         self._update_metrics_target()
+        if self.unit.is_leader():
+            self._update_metrics_endpoint_app_data()
         self.lxd_update_prometheus_manual_scrape_job()
 
         # Confirm that the config is valid

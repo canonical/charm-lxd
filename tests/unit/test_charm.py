@@ -81,7 +81,11 @@ def _charm_with_spaces(spaces, *, listen_metrics=False, https_port=8443, metrics
     return _FakeCharm(
         config={"lxd-listen-metrics": listen_metrics},
         _stored=SimpleNamespace(
-            config={"lxd-https-port": https_port, "lxd-metrics-port": metrics_port}
+            config={
+                "lxd-listen-metrics": listen_metrics,
+                "lxd-https-port": https_port,
+                "lxd-metrics-port": metrics_port,
+            }
         ),
         juju_space_get_address=lambda name, require_ipv4=False: spaces.get(name, ""),
     )
@@ -205,7 +209,9 @@ def test_config_changed_applies_all_changed_categories():
         config=config,
         _stored=stored,
         juju_set_proxy=mock.Mock(),
+        unit=mock.Mock(is_leader=mock.Mock(return_value=True)),
         _update_metrics_target=mock.Mock(),
+        _update_metrics_endpoint_app_data=mock.Mock(),
         lxd_update_prometheus_manual_scrape_job=mock.Mock(),
         config_is_valid=mock.Mock(return_value=True),
         system_clear_reboot_required=mock.Mock(),
@@ -231,7 +237,13 @@ def test_config_changed_applies_all_changed_categories():
     with mock.patch("charm.os.path.exists", return_value=False):
         charm._on_charm_config_changed(event)
 
-    for method in ("snap_install_lxd", "kernel_sysctl", "kernel_hardening", "snap_config_set"):
+    for method in (
+        "snap_install_lxd",
+        "kernel_sysctl",
+        "kernel_hardening",
+        "snap_config_set",
+        "_update_metrics_endpoint_app_data",
+    ):
         getattr(charm, method).assert_called_once_with()
     assert charm.config_changed() == {}
     event.defer.assert_not_called()
@@ -659,6 +671,15 @@ def test_metrics_target_combines_address_and_metrics_port():
     charm = _charm_with_spaces({"metrics": "10.0.0.1"}, listen_metrics=True, metrics_port=9101)
 
     assert charm.metrics_target == "10.0.0.1:9101"
+
+
+def test_pending_metrics_toggle_keeps_applied_target():
+    """A requested listener change only reaches Prometheus after it succeeds."""
+    charm = _charm_with_spaces(
+        {"https": "10.0.0.1", "metrics": "10.0.0.2"}, https_port=9444, metrics_port=9101
+    )
+    charm.config["lxd-listen-metrics"] = True
+    assert charm.metrics_target == "10.0.0.1:9444"
 
 
 def test_metrics_target_empty_without_address():
