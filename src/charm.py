@@ -973,8 +973,13 @@ class LxdCharm(CharmBase):
             return
 
         if self.unit.is_leader():
-            self._refresh_https_relations(self.model.relations["https"], event)
             self._leader_issue_join_token(event)
+            try:
+                self._refresh_https_relations(self.model.relations["https"], event)
+            except Exception:
+                # Let Juju commit the join token even if client endpoint publication fails.
+                logger.exception("Failed to refresh HTTPS relations after a cluster change")
+                event.defer()
         else:
             self._non_leader_join_cluster(event)
 

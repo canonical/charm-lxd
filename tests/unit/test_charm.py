@@ -463,6 +463,26 @@ def test_https_relation_withdraws_addresses_until_clients_are_trusted(recovery):
         assert relation.data[local]["addresses"] == address
 
 
+def test_https_refresh_failure_does_not_block_cluster_join():
+    """Commit peer changes when publication fails and retry the refresh on the next hook."""
+    calls = mock.Mock()
+    calls.refresh.side_effect = ConnectionError("member unavailable")
+    relations = [mock.Mock()]
+    charm = _FakeCharm(
+        config={"mode": "cluster"},
+        unit=mock.Mock(is_leader=mock.Mock(return_value=True)),
+        model=SimpleNamespace(relations={"https": relations}),
+        _update_metrics_target=mock.Mock(),
+        _update_metrics_endpoint_app_data=mock.Mock(),
+        _leader_issue_join_token=calls.join,
+        _refresh_https_relations=calls.refresh,
+    )
+    event = mock.Mock()
+    charm._on_cluster_relation_changed(event)
+    assert calls.mock_calls == [mock.call.join(event), mock.call.refresh(relations, event)]
+    event.defer.assert_called_once_with()
+
+
 def test_cluster_https_relation_publishes_client_api_endpoints():
     """Clients receive the active HTTPS bindings even when the cluster uses a separate network."""
     app, remote = _Bag("lxd"), _Bag("client")
