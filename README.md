@@ -56,7 +56,7 @@ To scrape metrics on a dedicated port, set `lxd-metrics-port` at deployment and
 enable `lxd-listen-metrics`. The dedicated port defaults to 9100.
 
 ```shell
-juju deploy ch:lxd --config lxd-listen-metrics=true --config lxd-metrics-port=9101
+juju deploy ch:lxd --config lxd-listen-metrics=true --config lxd-metrics-port=9100
 ```
 
 You can toggle `lxd-listen-metrics` after deployment. With the dedicated listener
