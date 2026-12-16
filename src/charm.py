@@ -28,6 +28,7 @@ from ops.charm import (
     ActionEvent,
     CharmBase,
     ConfigChangedEvent,
+    HookEvent,
     InstallEvent,
     RelationBrokenEvent,
     RelationChangedEvent,
@@ -39,17 +40,27 @@ from ops.charm import (
 from ops.framework import StoredState
 from ops.main import main
 from ops.model import (
+    Application,
     ActiveStatus,
     BlockedStatus,
     MaintenanceStatus,
     ModelError,
+    Relation,
     RelationData,
+    Unit,
 )
 
 logger = logging.getLogger(__name__)
 
 # Reduce verbosity of API calls made by pylxd
 logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
+def _format_endpoint(address: str, port: int) -> str:
+    """Format an IPv4 or IPv6 address and TCP port for LXD."""
+    if ":" in address:
+        address = f"[{address}]"
+    return f"{address}:{port}"
 
 
 def _normalize_pem(pem_data: str) -> str:
@@ -105,6 +116,8 @@ class LxdCharm(CharmBase):
         "https": 8443,
         "metrics": 9100,
     }
+
+    configurable_listeners = ("https", "metrics")
 
     def __init__(self, *args):
         """Initialize charm's variables."""
@@ -199,13 +212,21 @@ class LxdCharm(CharmBase):
             self._on_metrics_endpoint_relation_departed,
         )
 
+    def _listener_port(self, listener: str) -> int:
+        """Return the initialized port for a listener."""
+        if listener in self.configurable_listeners:
+            return int(self._stored.config.get(f"lxd-{listener}-port", self.ports[listener]))
+        return self.ports[listener]
+
+    @property
+    def _metrics_listener(self) -> str:
+        """Select the listener using the last successfully applied metrics toggle."""
+        return "metrics" if self._stored.config.get("lxd-listen-metrics") else "https"
+
     @property
     def metrics_port(self) -> int:
         """Return the port to use for metrics collection."""
-        port: int = self.ports["https"]
-        if self.config["lxd-listen-metrics"]:
-            port = self.ports["metrics"]
-        return port
+        return self._listener_port(self._metrics_listener)
 
     @property
     def metrics_address(self) -> str:
@@ -214,7 +235,7 @@ class LxdCharm(CharmBase):
         First check if there is a dedicated metrics endpoint and fallback to the generic https
         listener where metrics are also available.
         """
-        addr: str = self.juju_space_get_address("metrics") or self.juju_space_get_address("https")
+        addr = self.juju_space_get_address(self._metrics_listener)
         if not addr:
             return ""
 
@@ -496,6 +517,11 @@ class LxdCharm(CharmBase):
         while others are changable, sometimes requiring
         a service reload or even a machine reboot.
         """
+        if not self._stored.lxd_initialized:
+            # Installation may have been deferred. Replay this hook after the ports are validated.
+            event.defer()
+            return
+
         logger.info("Updating charm config")
 
         error = False
@@ -506,6 +532,7 @@ class LxdCharm(CharmBase):
 
         # Space binding changes will trigger this event but won't show up in self.config
         # so those need to be processed even when config_changed() returns nothing
+        old_https_address = self._stored.addresses.get("https", "")
         for listener in ("bgp", "dns", "https", "metrics"):
             # Check if we should listen
             toggle_key: str = f"lxd-listen-{listener}"
@@ -527,8 +554,17 @@ class LxdCharm(CharmBase):
             # Save the `lxd-listen-<listener>` toggle value
             self._stored.config[toggle_key] = toggle_value
 
+        https_address = self._stored.addresses.get("https", "")
+        if https_address != old_https_address and self.config.get("mode") == "cluster":
+            # Notify the leader after this member has applied its listener change.
+            self.set_peer_data_str(self.unit, "https_address", https_address)
+        # A deferred hook may already have applied the listener before the cluster was ready.
+        self._refresh_https_relations(self.model.relations["https"], event)
+
         # Keep the metrics data up to date
         self._update_metrics_target()
+        if self.unit.is_leader():
+            self._update_metrics_endpoint_app_data()
         self.lxd_update_prometheus_manual_scrape_job()
 
         # Confirm that the config is valid
@@ -653,6 +689,10 @@ class LxdCharm(CharmBase):
         if not self._stored.lxd_initialized:
             logger.info("Nothing to upgrade as LXD is not initialized yet")
             return
+
+        # Older revisions used the default port for listeners without a stored setting.
+        for listener in self.configurable_listeners:
+            self._stored.config.setdefault(f"lxd-{listener}-port", self.ports[listener])
 
         # If LXD was initialized and new `lxd-*` keys are introduced on
         # upgrades, those will need to be taken as-is (with a warning) because
@@ -934,6 +974,12 @@ class LxdCharm(CharmBase):
 
         if self.unit.is_leader():
             self._leader_issue_join_token(event)
+            try:
+                self._refresh_https_relations(self.model.relations["https"], event)
+            except Exception:
+                # Let Juju commit the join token even if client endpoint publication fails.
+                logger.exception("Failed to refresh HTTPS relations after a cluster change")
+                event.defer()
         else:
             self._non_leader_join_cluster(event)
 
@@ -1125,53 +1171,45 @@ class LxdCharm(CharmBase):
             self.lxd_trust_remove(fingerprint)
 
     def _on_https_relation_changed(self, event: RelationChangedEvent) -> None:
-        """Add the received client certificate to the trusted list.
+        """Publish connection details once the consumer has supplied its certificate."""
+        self._refresh_https_relations([event.relation], event)
 
-        If clustered, only the leader unit needs to take action.
-        """
-        # Relation cannot be rejected so notify the operator if it won't
-        # be usable and don't touch the remote unit data bag at all
-        if not self._stored.config["lxd-listen-https"]:
-            logger.error(
-                "The https relation is not usable (lxd-listen-https=false), "
-                "please update the config and relate again"
-            )
+    def _refresh_https_relations(self, relations: List[Relation], event: HookEvent) -> None:
+        """Reconcile existing HTTPS relations with the applied listener state."""
+        if not relations:
             return
 
-        # In cluster mode, only the leader needs to handle the received cert
-        if self.config.get("mode", "") == "cluster":
+        if self.config.get("mode") == "cluster":
             if not self.unit.is_leader():
                 return
-
-            # Unable to accept certificate because our cluster isn't bootstrapped yet
             if not self._stored.lxd_clustered:
-                logger.debug("Cluster not bootstrapped, deferring")
                 event.defer()
                 return
 
-        # If the remote side is clustered, it will use the app bag
-        # if not clustered, the unit bag will be used
-        d: Dict = {}
-        for bag in (event.app, event.unit):
-            if not bag:
-                continue
+        for relation in relations:
+            self._update_https_relation(relation)
 
-            d = dict(event.relation.data[bag])
-            if d.get("version", "") == "1.0":
-                logger.debug(f"Valid version found in {bag.name}")
-                break
-            else:
-                logger.error(f"Incompatible/missing version found in {bag.name}")
+    def _update_https_relation(self, relation: Relation) -> None:
+        """Withdraw disabled endpoints, or trust the consumer and publish connection details."""
+        owner = self.app if self._stored.lxd_clustered else self.unit
+        local_listener = self._stored.addresses.get("https")
+        if not local_listener and not (
+            self._stored.lxd_clustered and self.config.get("lxd-listen-https")
+        ):
+            relation.data[owner].pop("addresses", None)
+            return
+
+        clients: List[Union[Application, Unit]]
+        if relation.app and relation.data[relation.app].get("version") == "1.0":
+            clients = [relation.app]
         else:
-            logger.error("No compatible version found in any data bags")
+            clients = [
+                unit for unit in relation.units if relation.data[unit].get("version") == "1.0"
+            ]
+        clients = [bag for bag in clients if relation.data[bag].get("certificate")]
+        if not clients:
+            relation.data[owner].pop("addresses", None)
             return
-
-        cert = d.get("certificate", "")
-        if not cert:
-            logger.error(f"Missing certificate in {bag.name}")
-            return
-
-        projects = d.get("projects", "")
 
         client = pylxd.Client()
         host_env = client.host_info["environment"]
@@ -1190,29 +1228,37 @@ class LxdCharm(CharmBase):
             )
             return
 
-        # Only add the cert if not already trusted
-        cert_name = f"juju-relation-{bag.name}"
-        if not self.lxd_trust_fingerprint(cert_name):
-            if self.lxd_trust_add(cert=cert, name=cert_name, projects=projects):
-                msg = "The client certificate is now trusted"
-                if projects:
-                    msg += f" for the following project(s): {projects}"
-                logger.info(msg)
-            else:
-                msg = "Failed to add the certificate to the trusted list"
-                if projects:
-                    msg += f" for the following project(s): {projects}"
-                logger.error(msg)
-                return
-        else:
-            logger.debug(f"The client certificate ({cert_name=}) was already trusted")
-
-        addresses_list: List[str] = []
+        addresses_list: List[str] = list(host_env["addresses"]) if local_listener else []
         if host_env["server_clustered"]:
+            # Member URLs use the cluster binding. Ask each member for its client API endpoints.
             for member in client.cluster.members.all():
-                addresses_list.append(member.url.replace("https://", ""))
-        else:
-            addresses_list = host_env["addresses"]
+                if member.server_name == host_env["server_name"]:
+                    continue
+                try:
+                    response = client.api.get(params={"target": member.server_name})
+                except pylxd.exceptions.LXDAPIException as e:
+                    logger.warning(f"Unable to get HTTPS addresses for {member.server_name}: {e}")
+                    continue
+                addresses_list.extend(response.json()["metadata"]["environment"]["addresses"])
+
+        if not addresses_list:
+            relation.data[owner].pop("addresses", None)
+            return
+
+        # Addresses are shared by the consumer units; LXD authenticates each one separately.
+        any_trusted = False
+        for bag in clients:
+            data = relation.data[bag]
+            # LXD rejects slashes in new names. Also recognize existing unit certificates.
+            legacy_name = f"juju-relation-{bag.name}"
+            name = legacy_name.replace("/", ".")
+            if self.lxd_trust_fingerprint(name, legacy_name) or self.lxd_trust_add(
+                cert=data["certificate"], name=name, projects=data.get("projects", "")
+            ):
+                any_trusted = True
+        if not any_trusted:
+            relation.data[owner].pop("addresses", None)
+            return
 
         d = {
             "version": "1.0",
@@ -1222,14 +1268,8 @@ class LxdCharm(CharmBase):
             "addresses": ",".join(addresses_list),
         }
 
-        # In cluster mode, put the info in the app data bag
-        # otherwise put it in the unit data bag
-        if self._stored.lxd_clustered:
-            event.relation.data[self.app].update(d)
-            logger.debug(f"Connection information put in {self.app.name} app data")
-        else:
-            event.relation.data[self.unit].update(d)
-            logger.debug(f"Connection information put in {self.unit.name} unit data")
+        relation.data[owner].update(d)
+        logger.debug(f"Connection information put in {owner.name} data")
 
     def _on_https_relation_departed(self, event: RelationDepartedEvent) -> None:
         """Remove the client certificate of the departed unit.
@@ -1248,9 +1288,14 @@ class LxdCharm(CharmBase):
             logger.warning("Unable to remove the client certificate of the departed unit")
             return
 
-        fingerprint: str = self.lxd_trust_fingerprint(f"juju-relation-{event.unit.name}")
+        legacy_name = f"juju-relation-{event.unit.name}"
+        fingerprint = self.lxd_trust_fingerprint(legacy_name.replace("/", "."), legacy_name)
         if fingerprint:
             self.lxd_trust_remove(fingerprint)
+
+        # Check whether any remaining consumer still has a trusted certificate.
+        if event.relation.units and event.departing_unit != self.unit:
+            self._update_https_relation(event.relation)
 
     def _on_loki_push_api_endpoint_joined(self, event: RelationJoinedEvent):
         """Configure LXD to send logs to Loki."""
@@ -1522,9 +1567,21 @@ class LxdCharm(CharmBase):
                 self.unit_blocked(f"Can't modify lxd- keys after initialization: {k}")
                 return False
 
-        if not 1 <= int(self.config["lxd-cluster-port"]) <= 65535:
-            self.unit_blocked("lxd-cluster-port must be between 1 and 65535")
-            return False
+        for key in ("lxd-cluster-port", "lxd-https-port", "lxd-metrics-port"):
+            if not 1 <= int(self.config[key]) <= 65535:
+                self.unit_blocked(f"{key} must be between 1 and 65535")
+                return False
+
+        # These ports are fixed at deployment. Reserve the dedicated metrics port even
+        # when its listener is disabled so the operator can safely enable it later.
+        if not self._stored.lxd_initialized:
+            api_ports = ["lxd-https-port"]
+            if self.config.get("mode") == "cluster":
+                api_ports.append("lxd-cluster-port")
+            for key in api_ports:
+                if self.config["lxd-metrics-port"] == self.config[key]:
+                    self.unit_blocked(f"lxd-metrics-port must differ from {key}")
+                    return False
 
         # If lxd-preseed is set, ensure it's valid YAML. Allowed in any mode.
         preseed: str = self.config.get("lxd-preseed", "")
@@ -1740,9 +1797,7 @@ class LxdCharm(CharmBase):
         if not addr:
             self.unit_blocked("Unable to get the cluster space address")
             raise RuntimeError
-        if ":" in addr:
-            addr = f"[{addr}]"
-        return f"{addr}:{port}"
+        return _format_endpoint(addr, port)
 
     def lxd_cluster_join(self, token: str, member_config: List[Dict]) -> None:
         """Join an existing cluster."""
@@ -2258,6 +2313,9 @@ class LxdCharm(CharmBase):
 
         # Done with the initialization
         self._stored.config["lxd-cluster-port"] = cluster_port
+        for listener in self.configurable_listeners:
+            key = f"lxd-{listener}-port"
+            self._stored.config[key] = self.config[key]
         self._stored.config["mode"] = mode
         self._stored.config["lxd-preseed"] = preseed
         self._stored.config["lxd-init-storage"] = init_storage
@@ -2344,14 +2402,20 @@ class LxdCharm(CharmBase):
             logger.error(msg)
             return False
 
+        port = self._listener_port(listener)
+        endpoint = (
+            _format_endpoint(addr, port)
+            if addr and listener in self.configurable_listeners
+            else addr
+        )
         if addr:
-            msg = f"Configuring core.{listener}_address ({addr})"
+            msg = f"Configuring core.{listener}_address ({endpoint})"
         else:
             msg = f"Disabling core.{listener}_address"
         logger.debug(msg)
 
         try:
-            client.api.patch(json={"config": {f"core.{listener}_address": addr}})
+            client.api.patch(json={"config": {f"core.{listener}_address": endpoint}})
         except Exception as e:
             logger.error(f"Failed to set listener: {e}")
             return False
@@ -2360,7 +2424,7 @@ class LxdCharm(CharmBase):
         cmd: List[str] = ["close-port"]
         if addr:
             cmd = ["open-port"]
-        cmd += [str(self.ports[listener]), "--endpoints", listener]
+        cmd += [str(port), "--endpoints", listener]
         logger.debug(f"Calling {cmd}")
 
         try:
@@ -2410,8 +2474,8 @@ class LxdCharm(CharmBase):
             client.certificates.create(**config)
         except pylxd.exceptions.Conflict:
             logger.debug(f"Certificate for {name} already trusted")
-        except pylxd.exceptions.LXDAPIException as e:
-            logger.error(f"Failed to add certificated: {e}")
+        except (ValueError, pylxd.exceptions.LXDAPIException) as e:
+            logger.error(f"Failed to trust certificate for {name}: {e}")
             return False
 
         return True
@@ -2419,15 +2483,18 @@ class LxdCharm(CharmBase):
     def lxd_trust_fingerprint(
         self,
         name: str,
+        *aliases: str,
     ) -> str:
-        """Return the fingerprint of the client certificate with the provided name, if trusted.
+        """Return the fingerprint of the trusted certificate matching a name or alias.
 
         Return an empty str otherwise.
         """
         client = pylxd.Client()
-        for c in client.certificates.all():
-            if c.name == name:
-                fingerprint: str = c.fingerprint
+        # Request certificate records directly. The URL list can be null on an empty trust store.
+        response = client.api.certificates.get(params={"recursion": 1})
+        for cert in response.json()["metadata"] or []:
+            if cert.get("name") in (name, *aliases):
+                fingerprint: str = cert["fingerprint"]
                 logger.debug(f"The certificate named {name} has the fingerprint: {fingerprint}")
                 return fingerprint
         return ""
