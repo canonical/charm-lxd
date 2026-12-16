@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-slim
     steps:
     - name: Checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
 
@@ -55,7 +55,7 @@ jobs:
     - static-analysis
     steps:
     - name: Checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
 
@@ -67,7 +67,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Setup LXD
-      uses: canonical/setup-lxd@26bc8446fd35b5a48b491c62e01ac3ee570a9b7c
+      uses: canonical/setup-lxd@main
       with:
         channel: latest/edge
         preseed: ${{ steps.read_preseed.outputs.preseed }}
@@ -102,7 +102,7 @@ jobs:
           sudo snap remove --purge charmcraft
 
     - name: Upload charms
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: charms
         path: ./*.charm
@@ -115,7 +115,7 @@ jobs:
     - build
     steps:
     - name: Checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
 
@@ -127,7 +127,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Setup LXD
-      uses: canonical/setup-lxd@26bc8446fd35b5a48b491c62e01ac3ee570a9b7c
+      uses: canonical/setup-lxd@main
       with:
         channel: latest/edge
         preseed: ${{ steps.read_preseed.outputs.preseed }}
@@ -139,7 +139,7 @@ jobs:
           snap list --all
 
     - name: Download charms
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      uses: actions/download-artifact@v8.0.2
       with:
         name: charms
         path: .
@@ -277,7 +277,7 @@ jobs:
 
     - name: Juju debug-log
       if: always()
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: juju-debug-logs ${{ github.job }}
         path: juju-debug.log
@@ -291,7 +291,7 @@ jobs:
     - build
     steps:
     - name: Checkout
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
 
@@ -303,7 +303,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Setup LXD
-      uses: canonical/setup-lxd@26bc8446fd35b5a48b491c62e01ac3ee570a9b7c
+      uses: canonical/setup-lxd@main
       with:
         channel: latest/edge
         preseed: ${{ steps.read_preseed.outputs.preseed }}
@@ -315,7 +315,7 @@ jobs:
           snap list --all
 
     - name: Download charms
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      uses: actions/download-artifact@v8.0.2
       with:
         name: charms
         path: .
@@ -409,7 +409,7 @@ jobs:
 
     - name: Juju debug-log
       if: always()
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: juju-debug-logs ${{ github.job }}
         path: juju-debug.log
