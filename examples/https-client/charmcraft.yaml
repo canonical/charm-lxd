@@ -20,12 +20,19 @@ platforms:
 parts:
   charm:
     build-packages:
-    - cargo-1.85  # 22.04/24.04 bases comes with cargo==1.75.0 in main which is too old for python cryptography
+    - cargo-1.91
     - git
     - libffi-dev
     - libssl-dev
     - pkg-config
-    - rustc-1.85  # 22.04/24.04 bases comes with rustc==1.75.0 in main which is too old for python cryptography
+    - rustc-1.91
+    override-build: |
+      # Charmcraft resets PATH before invoking pip. Expose the packaged tools there.
+      # The wheel-only CI build omits the Rust build packages.
+      if [ -x /usr/lib/rust-1.91/bin/cargo ]; then
+        ln -sf /usr/lib/rust-1.91/bin/cargo /usr/lib/rust-1.91/bin/rustc /usr/local/bin/
+      fi
+      craftctl default
     charm-entrypoint: src/https-client.py
 
 config:
