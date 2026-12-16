@@ -33,6 +33,9 @@ jobs:
       with:
         persist-credentials: false
 
+    - name: Verify Actions lockfile
+      uses: github/gh-actions-lock@verify/v0.5.1
+
     - name: Install dependencies
       run: |
           set -eux
